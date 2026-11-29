@@ -4,13 +4,19 @@ import io.github.dailystruggle.anvil.LcaRegionFileStorage;
 import io.github.dailystruggle.anvil.RawChunkFrameSnapshot;
 import net.leaf.anvil.common.LcaInMemoryChunkCoordinator;
 import net.leaf.anvil.common.LcaInMemoryChunkCoordinator.DirectCoWSaveTicket;
+import net.leaf.anvil.common.LcaInMemoryChunkCoordinator.DirectOffHeapLoadCarrier;
 import net.leaf.anvil.common.LcaSectionBridge;
 import net.leaf.anvil.common.LeafAnvilRuntime;
+import net.leaf.anvil.fabric.DirectLcaChunkActivator;
+import net.leaf.anvil.fabric.DirectLcaChunkActivator.DirectParseResult;
+import net.leaf.anvil.fabric.DirectLoadCompoundTagBridge;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.ai.village.poi.PoiManager;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.PalettedContainerFactory;
 import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.chunk.storage.RegionStorageInfo;
@@ -25,18 +31,22 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Direct `SerializableChunkData` &lt;-&gt; `.lca` `ChunkFrame` + sparse `DirtyChunkLruCache` Mixin on
- * Fabric (`leafanvil-ADR-005` Workstream 2, `leafanvil-ADR-006`).
+ * Fabric (`leafanvil-ADR-005` Workstream 2, `leafanvil-ADR-006`, `anvil-api-ADR-007`).
  *
  * <p>Avoids adding non-static fields onto the Java `record` `SerializableChunkData` by tracking
- * pending {@link DirectCoWSaveTicket}s in a weak identity map, suppressing 24-section
- * `PalettedContainer#copy()` voxel inflation during `copyOf` and committing section-spliced CoW
- * slabs directly during off-thread `write()` without constructing `CompoundTag("sections")` trees.</p>
+ * pending {@link DirectCoWSaveTicket}s and {@link DirectParseResult}s in weak identity maps,
+ * activating off-heap Mode A chunks directly inside {@code parse} without {@code PalettedContainer.CODEC},
+ * suppressing 24-section `PalettedContainer#copy()` voxel inflation during `copyOf`, and committing
+ * section-spliced CoW slabs directly during off-thread `write()` without constructing
+ * `CompoundTag("sections")` trees.</p>
  *
  * @governedBy leafanvil-ADR-005
  * @governedBy leafanvil-ADR-006
+ * @governedBy anvil-api-ADR-007
  * @governedBy rtp-fabric-ADR-002
  * @governedBy ADR-115
  * @trace REQ-RTP-S-002
@@ -47,12 +57,61 @@ import java.util.logging.Level;
 public abstract class MixinSerializableChunkData {
 
     @Unique
+    private static final Logger LEAFANVIL_LOGGER =
+            Logger.getLogger(MixinSerializableChunkData.class.getName());
+
+    @Unique
     private static final Map<SerializableChunkData, DirectCoWSaveTicket> LEAFANVIL_DIRECT_TICKETS =
+            Collections.synchronizedMap(new WeakHashMap<>());
+
+    @Unique
+    private static final Map<SerializableChunkData, DirectParseResult> LEAFANVIL_DIRECT_LOAD_RESULTS =
             Collections.synchronizedMap(new WeakHashMap<>());
 
     @Unique
     private static final ThreadLocal<DirectCoWSaveTicket> LEAFANVIL_PENDING_COPY_TICKET =
             new ThreadLocal<>();
+
+    @Inject(method = "parse", at = @At("HEAD"), cancellable = true, require = 0)
+    private static void leafanvil$onParse(
+            LevelHeightAccessor heightAccessor,
+            PalettedContainerFactory containerFactory,
+            CompoundTag tag,
+            CallbackInfoReturnable<SerializableChunkData> cir
+    ) {
+        DirectOffHeapLoadCarrier carrier = DirectLoadCompoundTagBridge.getCarrier(tag);
+        if (carrier == null) {
+            return;
+        }
+        LeafAnvilRuntime rt = LeafAnvilRuntime.activeInstance();
+        LcaInMemoryChunkCoordinator coord = rt != null ? rt.chunkCoordinator() : null;
+        DirectParseResult parsed = DirectLcaChunkActivator.parseDirect(
+                heightAccessor, containerFactory, carrier, coord);
+        if (parsed != null && parsed.data() != null) {
+            LEAFANVIL_DIRECT_LOAD_RESULTS.put(parsed.data(), parsed);
+            cir.setReturnValue(parsed.data());
+            return;
+        }
+        try {
+            CompoundTag fallbackTag = DirectLcaChunkActivator.readStandardFallbackTag(carrier);
+            if (fallbackTag == null) {
+                cir.setReturnValue(null);
+            } else {
+                cir.setReturnValue(SerializableChunkData.parse(heightAccessor, containerFactory, fallbackTag));
+            }
+        } catch (Throwable t) {
+            LEAFANVIL_LOGGER.log(
+                    Level.WARNING,
+                    "[LeafAnvil] Standard fallback SerializableChunkData#parse failed for ("
+                            + carrier.chunkX() + "," + carrier.chunkZ() + "): " + t.getMessage(),
+                    t
+            );
+            if (coord != null) {
+                coord.recordDirectLoadFallback();
+            }
+            cir.setReturnValue(null);
+        }
+    }
 
     @Inject(method = "copyOf", at = @At("HEAD"), require = 0)
     private static void leafanvil$beforeCopyOf(
@@ -170,6 +229,8 @@ public abstract class MixinSerializableChunkData {
             ChunkPos pos,
             CallbackInfoReturnable<ProtoChunk> cir
     ) {
+        SerializableChunkData self = (SerializableChunkData) (Object) this;
+        DirectParseResult directResult = LEAFANVIL_DIRECT_LOAD_RESULTS.remove(self);
         ProtoChunk proto = cir.getReturnValue();
         if (level == null || pos == null || proto == null) {
             return;
@@ -180,6 +241,30 @@ public abstract class MixinSerializableChunkData {
         }
         String worldKey = level.dimension().identifier().toString();
         LcaInMemoryChunkCoordinator coord = rt.chunkCoordinator();
+        if (directResult != null
+                && directResult.backings() != null
+                && directResult.backings().length == proto.getSections().length) {
+            try {
+                coord.attachDirectOffHeapColumn(
+                        worldKey,
+                        pos.x(),
+                        pos.z(),
+                        directResult.carrier().view(),
+                        directResult.backings(),
+                        proto.getSections(),
+                        level.getGameTime(),
+                        true
+                );
+                return;
+            } catch (Throwable t) {
+                rt.accessor().log(
+                        Level.WARNING,
+                        "[LeafAnvil] Direct off-heap column mount failed on SerializableChunkData#read for "
+                                + pos + ": " + t.getMessage(),
+                        t
+                );
+            }
+        }
         LcaInMemoryChunkCoordinator.WorldVoxelStorageBinding binding = coord.getWorldVoxelStorageBinding(worldKey);
         if (binding == null || binding.voxelStorage() == null) {
             return;

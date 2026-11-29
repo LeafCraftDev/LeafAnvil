@@ -137,12 +137,31 @@ public final class NeoForgeLeafAnvilMod {
             long vanillaWireZlibBytes,
             long lcaWireLcd2Bytes,
             double wireReductionPct,
-            long cleanRevisitAckBytes
+            long cleanRevisitAckBytes,
+            long directOffHeapReads,
+            long directOffHeapActivations,
+            long fastNbtBypassed,
+            long fastNbtParsed,
+            long recalcBlockCountsSkipped,
+            long directLoadFallbacks,
+            long directBindNanos,
+            long directActivateNanos
     ) {
-        public String toLogSummary() {
-            return String.format(
-                    Locale.ROOT,
-                    "[LeafAnvil Telemetry] chunks=%d sections=%d (uniform=%d, nonUniform=%d) | RAM: vanilla=%d B vs lca=%d B (-%.2f%%) | Wire (batches=%d): vanillaZlib=%d B vs lcaLcd2=%d B (-%.2f%%, cleanRevisitAck=%d B)",
+        public DevTelemetrySnapshot(
+                long chunksSampled,
+                long sectionsSampled,
+                long uniformSections,
+                long nonUniformSections,
+                long vanillaMemoryBytes,
+                long lcaMemoryBytes,
+                double memoryReductionPct,
+                long batchesSampled,
+                long vanillaWireZlibBytes,
+                long lcaWireLcd2Bytes,
+                double wireReductionPct,
+                long cleanRevisitAckBytes
+        ) {
+            this(
                     chunksSampled,
                     sectionsSampled,
                     uniformSections,
@@ -154,7 +173,42 @@ public final class NeoForgeLeafAnvilMod {
                     vanillaWireZlibBytes,
                     lcaWireLcd2Bytes,
                     wireReductionPct,
-                    cleanRevisitAckBytes
+                    cleanRevisitAckBytes,
+                    0L,
+                    0L,
+                    0L,
+                    0L,
+                    0L,
+                    0L,
+                    0L,
+                    0L
+            );
+        }
+
+        public String toLogSummary() {
+            return String.format(
+                    Locale.ROOT,
+                    "[LeafAnvil Telemetry] chunks=%d sections=%d (uniform=%d, nonUniform=%d) | RAM: vanilla=%d B vs lca=%d B (-%.2f%%) | Wire (batches=%d): vanillaZlib=%d B vs lcaLcd2=%d B (-%.2f%%, cleanRevisitAck=%d B) | DirectLoad: reads=%d activations=%d fastNbtBypassed=%d fastNbtParsed=%d recalcSkipped=%d fallbacks=%d bindMs=%.2f activateMs=%.2f",
+                    chunksSampled,
+                    sectionsSampled,
+                    uniformSections,
+                    nonUniformSections,
+                    vanillaMemoryBytes,
+                    lcaMemoryBytes,
+                    memoryReductionPct,
+                    batchesSampled,
+                    vanillaWireZlibBytes,
+                    lcaWireLcd2Bytes,
+                    wireReductionPct,
+                    cleanRevisitAckBytes,
+                    directOffHeapReads,
+                    directOffHeapActivations,
+                    fastNbtBypassed,
+                    fastNbtParsed,
+                    recalcBlockCountsSkipped,
+                    directLoadFallbacks,
+                    directBindNanos / 1_000_000.0,
+                    directActivateNanos / 1_000_000.0
             );
         }
     }
@@ -1305,6 +1359,14 @@ public final class NeoForgeLeafAnvilMod {
         long lWire = telemetryLcaWireLcd2Bytes.get();
         double wireRed = vWire > 0 ? (1.0 - ((double) lWire / (double) vWire)) * 100.0 : 0.0;
 
+        NeoForgeLeafAnvilMod inst = sharedServerInstance;
+        net.leaf.anvil.common.LcaInMemoryChunkCoordinator.DirectLoadTelemetrySnapshot dl =
+                (inst != null && inst.runtime != null)
+                        ? inst.runtime.chunkCoordinator().directLoadTelemetrySnapshot()
+                        : new net.leaf.anvil.common.LcaInMemoryChunkCoordinator.DirectLoadTelemetrySnapshot(
+                                0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L
+                        );
+
         return new DevTelemetrySnapshot(
                 telemetryChunksSampled.get(),
                 telemetrySectionsSampled.get(),
@@ -1317,7 +1379,15 @@ public final class NeoForgeLeafAnvilMod {
                 vWire,
                 lWire,
                 wireRed,
-                telemetryCleanRevisitAckBytes.get()
+                telemetryCleanRevisitAckBytes.get(),
+                dl.directOffHeapReads(),
+                dl.directOffHeapActivations(),
+                dl.fastNbtBypassed(),
+                dl.fastNbtParsed(),
+                dl.recalcBlockCountsSkipped(),
+                dl.directLoadFallbacks(),
+                dl.directBindNanos(),
+                dl.directActivateNanos()
         );
     }
 
@@ -1391,12 +1461,32 @@ public final class NeoForgeLeafAnvilMod {
         if (server == null || level == null) {
             return;
         }
+        String name = worldName(level);
         Path root = server.getWorldPath(LevelResource.ROOT);
         Path dimDir = resolveDimensionDirectory(root, level);
         int minSectionY = level.getMinSectionY();
         int maxSectionY = level.getMaxSectionY() - 1;
         int sectionCount = Math.max(1, maxSectionY - minSectionY + 1);
-        this.runtime.attachAndInterceptWorld(worldName(level), dimDir, minSectionY, sectionCount, level);
+        io.github.dailystruggle.anvil.LcaRegionFileStorage.LcaWorldStorageSession session =
+                this.runtime.attachAndInterceptWorld(name, dimDir, minSectionY, sectionCount, level);
+        if (session != null && session.voxelStorage() != null) {
+            net.leaf.anvil.common.LcaInMemoryChunkCoordinator coord = this.runtime.chunkCoordinator();
+            coord.bindWorldVoxelStorage(
+                    name,
+                    session.voxelStorage(),
+                    DirectLcaChunkActivator.CANONICAL_TO_RUNTIME_LOOKUP,
+                    DirectLcaChunkActivator.RUNTIME_TO_CANONICAL_LOOKUP
+            );
+            String fullId = level.dimension().identifier().toString();
+            if (!fullId.equalsIgnoreCase(name)) {
+                coord.bindWorldVoxelStorage(
+                        fullId,
+                        session.voxelStorage(),
+                        DirectLcaChunkActivator.CANONICAL_TO_RUNTIME_LOOKUP,
+                        DirectLcaChunkActivator.RUNTIME_TO_CANONICAL_LOOKUP
+                );
+            }
+        }
     }
 
     private static String worldName(ServerLevel level) {
