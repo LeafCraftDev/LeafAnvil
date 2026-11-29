@@ -169,8 +169,9 @@ public abstract class MixinSerializableChunkData {
                 || (self.entities() != null && !self.entities().isEmpty())) {
             return;
         }
-        RawChunkFrameSnapshot coldSnap = ticket.column() != null ? ticket.column().coldSnapshot() : null;
-        if (coldSnap == null || self.lightCorrect() != coldSnap.hasIsLightOn()) {
+        if (ticket.column() == null
+                || !ticket.column().hasColdOrOffHeapBaseline()
+                || self.lightCorrect() != ticket.column().baselineHasIsLightOn()) {
             return;
         }
         int flushMask = ticket.flushMask();
@@ -201,8 +202,8 @@ public abstract class MixinSerializableChunkData {
         try {
             if (rt.chunkCoordinator().commitDirectCoWSaveTicketSync(ticket)) {
                 CompoundTag marker = new CompoundTag();
-                RawChunkFrameSnapshot snap = ticket.column().coldSnapshot();
-                marker.putInt("DataVersion", snap != null ? snap.dataVersion() : rt.config().defaultDataVersion());
+                int dv = ticket.column().baselineDataVersion();
+                marker.putInt("DataVersion", dv > 0 ? dv : rt.config().defaultDataVersion());
                 marker.putInt("xPos", self.chunkPos().x());
                 marker.putInt("yPos", self.minSectionY());
                 marker.putInt("zPos", self.chunkPos().z());

@@ -1,6 +1,7 @@
 package net.leaf.anvil.common;
 
 import io.github.dailystruggle.anvil.LcaDecodedChunkMeta;
+import io.github.dailystruggle.anvil.LcaModeABlockSection;
 import io.github.dailystruggle.anvil.LcaRegionFileStorage;
 import io.github.dailystruggle.anvil.LcaRegionReader;
 import io.github.dailystruggle.anvil.LcaSectionBacking;
@@ -34,7 +35,9 @@ import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -44,6 +47,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
@@ -135,6 +139,18 @@ public final class LcaInMemoryChunkCoordinator {
     private final boolean c2meDetected;
     private final int compactionWorkerThreads;
 
+    private static final byte[] SHARED_FULL_15_LIGHT_2048 = createSharedFull15Light2048();
+
+    private static byte[] createSharedFull15Light2048() {
+        byte[] arr = new byte[2048];
+        Arrays.fill(arr, (byte) 0xFF);
+        return arr;
+    }
+
+    private final LeafAnvilPrioritizedDictionary prioritizedDictionary = new LeafAnvilPrioritizedDictionary();
+    private final Map<LcaRegionFileStorage, Integer> storageSyncedDictVersions =
+            Collections.synchronizedMap(new WeakHashMap<>());
+
     private final AtomicLong directOffHeapReads = new AtomicLong();
     private final AtomicLong directOffHeapActivations = new AtomicLong();
     private final AtomicLong fastNbtBypassed = new AtomicLong();
@@ -143,10 +159,14 @@ public final class LcaInMemoryChunkCoordinator {
     private final AtomicLong directLoadFallbacks = new AtomicLong();
     private final AtomicLong directBindNanos = new AtomicLong();
     private final AtomicLong directActivateNanos = new AtomicLong();
+    private final AtomicLong directOffHeapSaves = new AtomicLong();
+    private final AtomicLong directOffHeapCleanSectionsWritten = new AtomicLong();
+    private final AtomicLong directOffHeapDirtySectionsCompacted = new AtomicLong();
+    private final AtomicLong residencySkipsZeroClients = new AtomicLong();
 
     /**
-     * Sub-stage telemetry snapshot for the zero-copy off-heap Mode A load pipeline
-     * (`anvil-api-ADR-007`).
+     * Sub-stage telemetry snapshot for the zero-copy off-heap Mode A load and gather-write save
+     * pipeline (`anvil-api-ADR-007`, `goldleaf-ADR-030`).
      */
     public record DirectLoadTelemetrySnapshot(
             long directOffHeapReads,
@@ -156,8 +176,59 @@ public final class LcaInMemoryChunkCoordinator {
             long recalcBlockCountsSkipped,
             long directLoadFallbacks,
             long directBindNanos,
-            long directActivateNanos
-    ) {}
+            long directActivateNanos,
+            long directOffHeapSaves,
+            long directOffHeapCleanSectionsWritten,
+            long directOffHeapDirtySectionsCompacted,
+            long residencySkipsZeroClients
+    ) {
+        public DirectLoadTelemetrySnapshot(
+                long directOffHeapReads,
+                long directOffHeapActivations,
+                long fastNbtBypassed,
+                long fastNbtParsed,
+                long recalcBlockCountsSkipped,
+                long directLoadFallbacks,
+                long directBindNanos,
+                long directActivateNanos
+        ) {
+            this(
+                    directOffHeapReads,
+                    directOffHeapActivations,
+                    fastNbtBypassed,
+                    fastNbtParsed,
+                    recalcBlockCountsSkipped,
+                    directLoadFallbacks,
+                    directBindNanos,
+                    directActivateNanos,
+                    0L,
+                    0L,
+                    0L,
+                    0L
+            );
+        }
+    }
+
+    public LeafAnvilPrioritizedDictionary prioritizedDictionary() {
+        return prioritizedDictionary;
+    }
+
+    /**
+     * Syncs this coordinator's {@link LeafAnvilPrioritizedDictionary} to {@code storage} whenever
+     * its version advances (`anvil-api-ADR-007`).
+     */
+    public void syncPrioritizedDictionaryToStorage(LcaRegionFileStorage storage) {
+        if (storage == null) {
+            return;
+        }
+        int curVer = prioritizedDictionary.version();
+        Integer lastVer = storageSyncedDictVersions.get(storage);
+        if (lastVer != null && lastVer == curVer) {
+            return;
+        }
+        int synced = prioritizedDictionary.syncToStorage(storage, lastVer != null ? lastVer : 0);
+        storageSyncedDictVersions.put(storage, synced);
+    }
 
     public void recordDirectOffHeapRead() {
         directOffHeapReads.incrementAndGet();
@@ -201,7 +272,11 @@ public final class LcaInMemoryChunkCoordinator {
                 recalcBlockCountsSkipped.get(),
                 directLoadFallbacks.get(),
                 directBindNanos.get(),
-                directActivateNanos.get()
+                directActivateNanos.get(),
+                directOffHeapSaves.get(),
+                directOffHeapCleanSectionsWritten.get(),
+                directOffHeapDirtySectionsCompacted.get(),
+                residencySkipsZeroClients.get()
         );
     }
 
@@ -214,6 +289,10 @@ public final class LcaInMemoryChunkCoordinator {
         directLoadFallbacks.set(0L);
         directBindNanos.set(0L);
         directActivateNanos.set(0L);
+        directOffHeapSaves.set(0L);
+        directOffHeapCleanSectionsWritten.set(0L);
+        directOffHeapDirtySectionsCompacted.set(0L);
+        residencySkipsZeroClients.set(0L);
     }
 
     /**
@@ -813,6 +892,57 @@ public final class LcaInMemoryChunkCoordinator {
             return directOffHeapView;
         }
 
+        /**
+         * Returns the already-materialized {@link RawChunkFrameSnapshot} without triggering an
+         * off-heap-to-heap copy from {@link #directOffHeapView}.
+         */
+        public RawChunkFrameSnapshot peekColdSnapshot() {
+            return this.coldSnapshot;
+        }
+
+        /**
+         * Returns {@code true} when this column has either a materialized cold snapshot or a
+         * zero-copy off-heap Mode A view, without triggering heap materialization.
+         */
+        public boolean hasColdOrOffHeapBaseline() {
+            return this.coldSnapshot != null || this.directOffHeapView != null;
+        }
+
+        /**
+         * Returns the chunk's baseline Minecraft {@code DataVersion} without materializing an
+         * off-heap chunk view onto the Java heap.
+         */
+        public int baselineDataVersion() {
+            RawChunkFrameSnapshot snap = this.coldSnapshot;
+            if (snap != null) {
+                return snap.dataVersion();
+            }
+            LcaRegionReader.DirectOffHeapChunkView view = this.directOffHeapView;
+            return view != null ? view.dataVersion() : 0;
+        }
+
+        /**
+         * Returns the chunk's baseline {@code isLightOn} flag without materializing an off-heap
+         * chunk view onto the Java heap.
+         */
+        public boolean baselineHasIsLightOn() {
+            RawChunkFrameSnapshot snap = this.coldSnapshot;
+            if (snap != null) {
+                return snap.hasIsLightOn();
+            }
+            LcaRegionReader.DirectOffHeapChunkView view = this.directOffHeapView;
+            return view != null && view.hasIsLightOn();
+        }
+
+        void replaceDirectOffHeapViewAfterWrite(LcaRegionReader.DirectOffHeapChunkView refreshedViewOrNull) {
+            this.directOffHeapView = refreshedViewOrNull;
+            this.coldSnapshot = null;
+            this.chunkFrame = null;
+            this.sectionOffsets = null;
+            this.dirtySectionBitmask32 = 0;
+            this.baselineComputed = false;
+        }
+
         public RawChunkFrameSnapshot coldSnapshot() {
             RawChunkFrameSnapshot snap = this.coldSnapshot;
             if (snap != null) {
@@ -1180,6 +1310,7 @@ public final class LcaInMemoryChunkCoordinator {
         if (voxelStorage == null) {
             worldStorageBindings.remove(key);
         } else {
+            syncPrioritizedDictionaryToStorage(voxelStorage);
             worldStorageBindings.put(
                     key,
                     new WorldVoxelStorageBinding(voxelStorage, canonicalToRuntimeId, runtimeIdToCanonical));
@@ -2244,7 +2375,7 @@ public final class LcaInMemoryChunkCoordinator {
     public DirectCoWSaveTicket captureDirectCoWSaveTicket(String worldName, int chunkX, int chunkZ) {
         ChunkColumnKey key = new ChunkColumnKey(worldName, chunkX, chunkZ);
         TrackedChunkColumn col = activeChunks.get(key);
-        if (col == null || col.isUnloaded() || col.coldSnapshot() == null || col.backingStorage() == null) {
+        if (col == null || col.isUnloaded() || !col.hasColdOrOffHeapBaseline() || col.backingStorage() == null) {
             return null;
         }
         int secCount = col.sectionCount();
@@ -2271,17 +2402,34 @@ public final class LcaInMemoryChunkCoordinator {
 
     /**
      * Executes a {@link DirectCoWSaveTicket} on the chunk serialization I/O worker (`SerializableChunkData#write()`),
-     * splicing clean `SectionFrame`s verbatim, re-encoding only `flushMask` dirty sections via CoW,
-     * swapping `TrackedChunkColumn.chunkFrame`, and removing clean entries from `DirtyChunkLruCache`.
+     * preferring zero-copy off-heap Mode A gather writes (`writeFreshChunkDirectOffHeapModeA`) when
+     * the column is backed by a {@link LcaRegionReader.DirectOffHeapChunkView}, or splicing clean
+     * `SectionFrame`s verbatim via CoW otherwise (`anvil-api-ADR-007`, `leafanvil-ADR-005`).
      */
     public boolean commitDirectCoWSaveTicketSync(DirectCoWSaveTicket ticket) throws IOException {
         if (ticket == null || ticket.column() == null || ticket.column().isUnloaded()) {
             return false;
         }
         TrackedChunkColumn col = ticket.column();
-        RawChunkFrameSnapshot coldSnap = col.coldSnapshot();
         LcaRegionFileStorage storage = col.backingStorage();
-        if (coldSnap == null || storage == null) {
+        if (storage == null) {
+            return false;
+        }
+        LcaRegionReader.DirectOffHeapChunkView offHeapView = col.directOffHeapView();
+        if (offHeapView != null && col.peekColdSnapshot() == null && !storage.modeBLcd2()) {
+            if (ticket.flushMask() == 0 && storage.doesChunkExist(col.chunkX(), col.chunkZ())) {
+                pruneCleanChunkFromDirtyLru(ticket.key(), col);
+                if (!hasActiveWireOrShardConsumers()) {
+                    residencySkipsZeroClients.incrementAndGet();
+                }
+                return true;
+            }
+            if (commitDirectOffHeapModeAGatherWrite(ticket, col, offHeapView, storage)) {
+                return true;
+            }
+        }
+        RawChunkFrameSnapshot coldSnap = col.coldSnapshot();
+        if (coldSnap == null) {
             return false;
         }
         if (ticket.flushMask() == 0) {
@@ -2312,6 +2460,297 @@ public final class LcaInMemoryChunkCoordinator {
         );
         clearFlushedAgentCarriers(ticket.key(), col, ticket.flushMask());
         pruneCleanChunkFromDirtyLru(ticket.key(), col);
+        return true;
+    }
+
+    /**
+     * Zero-copy off-heap Mode A gather-write commit path (`anvil-api-ADR-007`, `goldleaf-ADR-030`):
+     * passes clean off-heap sections verbatim via {@link LcaSectionBacking#toDirectModeASectionRef()},
+     * compacts only dirty sections off-lock into {@link LcaModeABlockSection}, resolves palettes
+     * through {@link LeafAnvilPrioritizedDictionary}, preserves the residual metadata tail without
+     * full-chunk heap copies, and skips post-write disk read-back when zero wire/shard consumers
+     * are active.
+     */
+    private boolean commitDirectOffHeapModeAGatherWrite(
+            DirectCoWSaveTicket ticket,
+            TrackedChunkColumn col,
+            LcaRegionReader.DirectOffHeapChunkView offHeapView,
+            LcaRegionFileStorage storage
+    ) throws IOException {
+        IntFunction<String> runtimeToCanon = col.runtimeIdToCanonical();
+        if (runtimeToCanon == null) {
+            return false;
+        }
+        LcaDecodedChunkMeta meta = offHeapView.directMeta();
+        if (meta == null) {
+            return false;
+        }
+        int secCount = col.sectionCount();
+        if (secCount <= 0 || secCount != offHeapView.sectionCount()) {
+            return false;
+        }
+
+        CompactionSnapshot[] snaps = ticket.sectionSnapshots();
+        byte[][] skyOverrides = ticket.updatedSectionSkyLightOrNull();
+        byte[][] blkOverrides = ticket.updatedSectionBlockLightOrNull();
+
+        String[][] sectionBlockPalettes = new String[secCount][];
+        LcaModeABlockSection.DirectModeASectionRef[] sectionOffHeapModeA =
+                new LcaModeABlockSection.DirectModeASectionRef[secCount];
+        LcaModeABlockSection[] sectionPreEncodedModeA = new LcaModeABlockSection[secCount];
+        int[][] sectionPreResolvedDictIds = new int[secCount][];
+        String[][] sectionBiomePalettes = new String[secCount][];
+        int[][] sectionPreResolvedBiomeDictIds = new int[secCount][];
+        long[][] sectionBiomeData = new long[secCount][];
+        byte[][] sectionSkyLight = new byte[secCount][];
+        byte[][] sectionBlockLight = new byte[secCount][];
+
+        LcaDecodedChunkMeta.DecodedSectionMeta[] metaBySectionIdx =
+                new LcaDecodedChunkMeta.DecodedSectionMeta[secCount];
+        int minSecY = meta.minSectionY();
+        for (LcaDecodedChunkMeta.DecodedSectionMeta sm : meta.sections()) {
+            if (sm != null) {
+                int idx = sm.sectionY() - minSecY;
+                if (idx >= 0 && idx < secCount) {
+                    metaBySectionIdx[idx] = sm;
+                }
+            }
+        }
+
+        List<String> metaBiomeKeys = meta.biomeKeys();
+        int cleanSectionsCount = 0;
+        int dirtySectionsCount = 0;
+
+        for (int s = 0; s < secCount; s++) {
+            LcaSectionBacking sec = col.section(s);
+            CompactionSnapshot snap = (snaps != null && s < snaps.length) ? snaps[s] : null;
+            if (sec == null || sec.isUnloaded()) {
+                sectionPreResolvedDictIds[s] = new int[] {0};
+            } else if (snap == null) {
+                LcaModeABlockSection.DirectModeASectionRef offRef = sec.toDirectModeASectionRef();
+                int[] offPalRuntime = offRef != null ? sec.offHeapPaletteRuntimeIds() : null;
+                if (offRef != null && offPalRuntime != null && offPalRuntime.length == offRef.paletteLength()) {
+                    if (!resolveBlockPaletteForGatherWrite(
+                            offPalRuntime, runtimeToCanon, s, sectionPreResolvedDictIds, sectionBlockPalettes)) {
+                        return false;
+                    }
+                    sectionOffHeapModeA[s] = offRef;
+                    cleanSectionsCount++;
+                } else if (sec.isCleanUniform()) {
+                    int[] single = new int[] {Math.max(0, sec.uniformStateId())};
+                    if (!resolveBlockPaletteForGatherWrite(
+                            single, runtimeToCanon, s, sectionPreResolvedDictIds, sectionBlockPalettes)) {
+                        return false;
+                    }
+                    cleanSectionsCount++;
+                } else {
+                    int[] voxels = sec.materializeEphemeralStateIds(null, null);
+                    LcaModeABlockSection encoded = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+                    if (encoded == null) {
+                        int[] single = new int[] {Math.max(0, voxels[0])};
+                        if (!resolveBlockPaletteForGatherWrite(
+                                single, runtimeToCanon, s, sectionPreResolvedDictIds, sectionBlockPalettes)) {
+                            return false;
+                        }
+                    } else {
+                        if (!resolveBlockPaletteForGatherWrite(
+                                encoded.paletteRuntimeIds(), runtimeToCanon, s,
+                                sectionPreResolvedDictIds, sectionBlockPalettes)) {
+                            return false;
+                        }
+                        sectionPreEncodedModeA[s] = encoded;
+                    }
+                    cleanSectionsCount++;
+                }
+            } else {
+                int[] voxels = sec.materializeEphemeralStateIds(null, null);
+                LcaModeABlockSection encoded = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+                if (encoded == null) {
+                    int[] single = new int[] {Math.max(0, voxels[0])};
+                    if (!resolveBlockPaletteForGatherWrite(
+                            single, runtimeToCanon, s, sectionPreResolvedDictIds, sectionBlockPalettes)) {
+                        return false;
+                    }
+                } else {
+                    if (!resolveBlockPaletteForGatherWrite(
+                            encoded.paletteRuntimeIds(), runtimeToCanon, s,
+                            sectionPreResolvedDictIds, sectionBlockPalettes)) {
+                        return false;
+                    }
+                    sectionPreEncodedModeA[s] = encoded;
+                }
+                dirtySectionsCount++;
+            }
+
+            LcaDecodedChunkMeta.DecodedSectionMeta sm = metaBySectionIdx[s];
+            if (sm != null && sm.biomeGlobalDictIds() != null && sm.biomeGlobalDictIds().length > 0) {
+                int[] bIds = sm.biomeGlobalDictIds();
+                int[] preBiomes = new int[bIds.length];
+                String[] strBiomes = new String[bIds.length];
+                boolean allPrioritized = true;
+                for (int b = 0; b < bIds.length; b++) {
+                    int bId = bIds[b];
+                    String bKey = (bId >= 0 && bId < metaBiomeKeys.size())
+                            ? metaBiomeKeys.get(bId)
+                            : "minecraft:plains";
+                    strBiomes[b] = bKey;
+                    int pId = prioritizedDictionary.observeBiome(bKey);
+                    if (pId >= 0) {
+                        preBiomes[b] = pId;
+                    } else {
+                        allPrioritized = false;
+                    }
+                }
+                if (allPrioritized) {
+                    sectionPreResolvedBiomeDictIds[s] = preBiomes;
+                } else {
+                    sectionBiomePalettes[s] = strBiomes;
+                }
+                sectionBiomeData[s] = sm.biomePackedLongs();
+            } else {
+                sectionPreResolvedBiomeDictIds[s] = new int[] {0};
+            }
+
+            byte[] sky = (skyOverrides != null && s < skyOverrides.length) ? skyOverrides[s] : null;
+            if (sky == null && sm != null) {
+                if (sm.skyLightKind() == LcaDecodedChunkMeta.LIGHT_ARRAY) {
+                    sky = sm.skyLightBytes();
+                } else if (sm.skyLightKind() == LcaDecodedChunkMeta.LIGHT_FULL_15) {
+                    sky = SHARED_FULL_15_LIGHT_2048;
+                }
+            }
+            sectionSkyLight[s] = sky;
+
+            byte[] blk = (blkOverrides != null && s < blkOverrides.length) ? blkOverrides[s] : null;
+            if (blk == null && sm != null) {
+                if (sm.blockLightKind() == LcaDecodedChunkMeta.LIGHT_ARRAY) {
+                    blk = sm.blockLightBytes();
+                } else if (sm.blockLightKind() == LcaDecodedChunkMeta.LIGHT_FULL_15) {
+                    blk = SHARED_FULL_15_LIGHT_2048;
+                }
+            }
+            sectionBlockLight[s] = blk;
+        }
+
+        syncPrioritizedDictionaryToStorage(storage);
+        byte[] residualTail = offHeapView.copyResidualMetadataTailBytes();
+        String statusName = (meta.statusName() != null && !meta.statusName().isEmpty())
+                ? meta.statusName()
+                : "minecraft:full";
+
+        storage.writeFreshChunkDirectOffHeapModeA(
+                col.chunkX(),
+                col.chunkZ(),
+                meta.dataVersion(),
+                Math.max(meta.lastUpdateTick(), col.lastUpdateTick()),
+                meta.inhabitedTimeTicks(),
+                statusName,
+                sectionBlockPalettes,
+                sectionOffHeapModeA,
+                sectionPreEncodedModeA,
+                null,
+                null,
+                sectionPreResolvedDictIds,
+                null,
+                null,
+                null,
+                sectionBiomePalettes,
+                sectionPreResolvedBiomeDictIds,
+                sectionBiomeData,
+                sectionSkyLight,
+                sectionBlockLight,
+                residualTail,
+                null
+        );
+
+        EpochCommitFence fence = getOrCreateRegionFence(
+                ticket.key().worldKey(), col.chunkX() >> 5, col.chunkZ() >> 5);
+        int localIdx10 = LcaWireStreamProtocol.toLocalChunkIndex10(col.chunkX(), col.chunkZ());
+        if (snaps != null) {
+            for (int s = 0; s < snaps.length; s++) {
+                CompactionSnapshot snap = snaps[s];
+                if (snap == null) {
+                    continue;
+                }
+                LcaSectionBacking sec = col.section(s);
+                if (sec != null && !sec.isUnloaded()) {
+                    if (sec.compactFrozenOverlayOffThread(snap, this.defaultGlobalPaletteBits)) {
+                        fence.tryCommitChunkEpoch(localIdx10, snap.epoch());
+                    }
+                }
+            }
+        }
+
+        if (hasActiveWireOrShardConsumers()) {
+            LcaRegionReader.DirectOffHeapChunkView refreshedView = storage.readDirectOffHeapChunkView(
+                    col.chunkX(), col.chunkZ(), col.canonicalToRuntimeId());
+            if (refreshedView != null) {
+                refreshedView.bind();
+                col.replaceDirectOffHeapViewAfterWrite(refreshedView);
+            }
+        } else {
+            residencySkipsZeroClients.incrementAndGet();
+        }
+
+        directOffHeapSaves.incrementAndGet();
+        directOffHeapCleanSectionsWritten.addAndGet(cleanSectionsCount);
+        directOffHeapDirtySectionsCompacted.addAndGet(dirtySectionsCount);
+        clearFlushedAgentCarriers(ticket.key(), col, ticket.flushMask());
+        dirtyOverlayChunkKeys.remove(ticket.key());
+        pruneCleanChunkFromDirtyLru(ticket.key(), col);
+        return true;
+    }
+
+    private boolean resolveBlockPaletteForGatherWrite(
+            int[] runtimeIds,
+            IntFunction<String> runtimeToCanon,
+            int sectionIdx,
+            int[][] preResolvedOut,
+            String[][] canonicalOut
+    ) {
+        int len = runtimeIds.length;
+        int[] pre = new int[len];
+        String[] canon = null;
+        boolean allPrioritized = true;
+        for (int i = 0; i < len; i++) {
+            int rid = runtimeIds[i];
+            int dictId = prioritizedDictionary.lookupBlockDictId(rid);
+            if (dictId < 0) {
+                String cStr = runtimeToCanon.apply(rid);
+                if (cStr == null || cStr.isEmpty()) {
+                    return false;
+                }
+                dictId = prioritizedDictionary.observeBlockState(rid, cStr);
+                if (dictId < 0) {
+                    allPrioritized = false;
+                    if (canon == null) {
+                        canon = new String[len];
+                        for (int k = 0; k < i; k++) {
+                            String prev = runtimeToCanon.apply(runtimeIds[k]);
+                            if (prev == null || prev.isEmpty()) {
+                                return false;
+                            }
+                            canon[k] = prev;
+                        }
+                    }
+                    canon[i] = cStr;
+                    continue;
+                }
+            }
+            pre[i] = dictId;
+            if (canon != null) {
+                String cStr = runtimeToCanon.apply(rid);
+                if (cStr == null || cStr.isEmpty()) {
+                    return false;
+                }
+                canon[i] = cStr;
+            }
+        }
+        if (allPrioritized) {
+            preResolvedOut[sectionIdx] = pre;
+        } else {
+            canonicalOut[sectionIdx] = canon;
+        }
         return true;
     }
 
@@ -2512,8 +2951,13 @@ public final class LcaInMemoryChunkCoordinator {
                                 : null,
                         null
                 );
-                RawChunkFrameSnapshot refreshedSnap = storage.readRawChunkFrame(
-                        col.chunkX(), col.chunkZ(), canonToRuntime);
+                RawChunkFrameSnapshot refreshedSnap = null;
+                if (hasActiveWireOrShardConsumers()) {
+                    refreshedSnap = storage.readRawChunkFrame(
+                            col.chunkX(), col.chunkZ(), canonToRuntime);
+                } else {
+                    residencySkipsZeroClients.incrementAndGet();
+                }
                 if (refreshedSnap == null) {
                     int newResRel = ((newColdFrame[22] & 0xFF) << 8) | (newColdFrame[23] & 0xFF);
                     refreshedSnap = new RawChunkFrameSnapshot(
