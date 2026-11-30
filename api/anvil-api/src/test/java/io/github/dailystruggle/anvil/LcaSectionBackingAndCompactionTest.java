@@ -83,7 +83,7 @@ class LcaSectionBackingAndCompactionTest {
     }
 
     @Test
-    @DisplayName("Sparse dirty cell map transitions (1..16 -> 64 -> 256 -> 1024 without int[4096]), idempotent overwrites, and bounded probe length")
+    @DisplayName("Sparse dirty cell map transitions (1..8 -> 32 -> 64 -> 256 -> 1024 without int[4096]), idempotent overwrites, and bounded probe length")
     void stageTransitionsInPlaceOverwriteAndProbeBound() {
         LcaSectionBacking backing = new LcaSectionBacking(
                 null,
@@ -101,26 +101,39 @@ class LcaSectionBackingAndCompactionTest {
         assertEquals(0, backing.maxProbeLengthInOverlay());
         assertTrue(backing.hasOnlyAir());
 
-        // Insert 1..16 unique voxels -> STAGE_LINEAR_16
-        for (int i = 0; i < 16; i++) {
+        // Insert 1..8 unique voxels -> STAGE_LINEAR_8 (== STAGE_LINEAR_16, 8 slots = 32 B)
+        for (int i = 0; i < 8; i++) {
             backing.setStateId(i & 15, (i >>> 4) & 15, (i * 3) & 15, i + 1, 10L + i);
+            assertEquals(LcaSectionBacking.STAGE_LINEAR_8, backing.overlayStage());
             assertEquals(LcaSectionBacking.STAGE_LINEAR_16, backing.overlayStage());
+            assertEquals(LcaSectionBacking.LINEAR_8_CAPACITY, backing.activeOverlayCapacity());
             assertEquals(i + 1, backing.dirtyCount());
         }
-        assertEquals(16, backing.nonEmptyBlockCount());
+        assertEquals(8, backing.nonEmptyBlockCount());
         assertFalse(backing.hasOnlyAir());
-        assertEquals(1, backing.tickingBlockCount());
 
-        // Overwrite existing 16 coordinates multiple times -> dirtyCount remains 16, stage stays STAGE_LINEAR_16
-        for (int i = 0; i < 16; i++) {
+        // Overwrite existing 8 coordinates multiple times -> dirtyCount remains 8, stage stays STAGE_LINEAR_8
+        for (int i = 0; i < 8; i++) {
             backing.setStateId(i & 15, (i >>> 4) & 15, (i * 3) & 15, i + 100, 50L + i);
-            assertEquals(16, backing.dirtyCount(), "In-place overwrite in STAGE_LINEAR_16 must not increment dirtyCount");
-            assertEquals(LcaSectionBacking.STAGE_LINEAR_16, backing.overlayStage());
+            assertEquals(8, backing.dirtyCount(), "In-place overwrite in STAGE_LINEAR_8 must not increment dirtyCount");
+            assertEquals(LcaSectionBacking.STAGE_LINEAR_8, backing.overlayStage());
+            assertEquals(LcaSectionBacking.LINEAR_8_CAPACITY, backing.activeOverlayCapacity());
             assertEquals(i + 100, backing.getStateId(i & 15, (i >>> 4) & 15, (i * 3) & 15));
         }
+
+        // Insert 9th..16th unique voxels -> spills to 32-slot hash (STAGE_HASH_64)
+        for (int i = 8; i < 16; i++) {
+            backing.setStateId(i & 15, (i >>> 4) & 15, (i * 3) & 15, i + 1, 60L + i);
+            assertEquals(LcaSectionBacking.STAGE_HASH_64, backing.overlayStage());
+            assertEquals(LcaSectionBacking.HASH_32_CAPACITY, backing.activeOverlayCapacity());
+            assertEquals(i + 1, backing.dirtyCount());
+        }
+        assertEquals(1, backing.tickingBlockCount());
+        // Overwrite ticking block (i=9 -> state 10) to non-ticking
+        backing.setStateId(9, 0, (9 * 3) & 15, 109, 79L);
         assertEquals(0, backing.tickingBlockCount());
 
-        // Insert 17th..48th unique voxels -> STAGE_HASH_64 (capped at 48 / 64 = 75% load factor)
+        // Insert 17th..48th unique voxels -> 32-slot hash (up to 24) then 64-slot hash (25..48 = 75% load factor)
         for (int i = 16; i < 48; i++) {
             int x = i & 15;
             int y = (i >>> 2) & 15;
@@ -129,6 +142,7 @@ class LcaSectionBackingAndCompactionTest {
             assertEquals(LcaSectionBacking.STAGE_HASH_64, backing.overlayStage());
             assertEquals(i + 1, backing.dirtyCount());
         }
+        assertEquals(LcaSectionBacking.HASH_64_CAPACITY, backing.activeOverlayCapacity());
         assertEquals(48, backing.dirtyCount());
         assertFalse(backing.isReadyForQuietWindowCompaction(150L, 20L));
         assertTrue(backing.isReadyForQuietWindowCompaction(167L, 20L));
@@ -161,9 +175,6 @@ class LcaSectionBackingAndCompactionTest {
         // 50 and 500 unique edits scale sparsely (256 -> 1024 slots) without allocating int[4096]
         int added = 49;
         for (int p = 0; p < 4096 && added < 500; p++) {
-            int x = p & 15;
-            int z = (p >>> 4) & 15;
-            int y = (p >>> 8) & 15;
             if (backing.activeOverlay().getStateId(p) < 0) {
                 backing.recordDirtyVoxel(p, 0, (p % 250) + 1, 300L + added);
                 added++;
@@ -330,10 +341,9 @@ class LcaSectionBackingAndCompactionTest {
                             byte[] candidateBase = new byte[4096];
                             targetSnap.frozenOverlay().forEachEntry((p, s) -> candidateBase[p] = (byte) s);
 
-                            if (backing.completeCompaction(targetSnap.epoch(), candidateBase, 0)) {
-                                if (snap2 != null && targetSnap == snap1) {
-                                    staleSectionCommits.incrementAndGet();
-                                }
+                            if (backing.completeCompaction(targetSnap.epoch(), candidateBase, 0)
+                                    && snap2 != null && targetSnap == snap1) {
+                                staleSectionCommits.incrementAndGet();
                             }
 
                             if (fence.tryCommitChunkEpoch(chunkIdx, targetSnap.epoch())) {
@@ -1226,6 +1236,115 @@ class LcaSectionBackingAndCompactionTest {
             assertEquals(4096, backing300.nonEmptyBlockCount());
             assertTrue(backing300.tickingBlockCount() > 0);
             assertEquals(10, backing300.getStateId(9, 0, 0));
+
+            // Verify fromColdSectionFrameHydrated retains CompactBaseIndex immediately and matches forEachMatchingCoordinate
+            LcaSectionBacking hydrated300 = LcaSectionBacking.fromColdSectionFrameHydrated(
+                    enc300.frameBytes, 0, id -> id != 0, id -> (id & 1) == 0, id -> false);
+            assertTrue(hydrated300.hasHydratedCompactBaseIndex(), "Hydrated cold section must retain CompactBaseIndex");
+            assertEquals(4096, hydrated300.nonEmptyBlockCount());
+            assertEquals(backing300.tickingBlockCount(), hydrated300.tickingBlockCount());
+
+            java.util.List<Integer> minorityMatches = new java.util.ArrayList<>();
+            hydrated300.forEachMatchingCoordinate(id -> id == 2 || id == 10, minorityMatches::add);
+            assertEquals(java.util.List.of(1, 9), minorityMatches);
+
+            java.util.List<Integer> majorityMatches = new java.util.ArrayList<>();
+            hydrated300.forEachMatchingCoordinate(id -> id == 1, majorityMatches::add);
+            assertEquals(4096 - 299, majorityMatches.size());
+
+            // Dirty overlay override must also be reflected by forEachMatchingCoordinate
+            hydrated300.setAndGetPreviousStateId(0, 0, 0, 10, 0L, null);
+            java.util.List<Integer> dirtyMatches = new java.util.ArrayList<>();
+            hydrated300.forEachMatchingCoordinate(id -> id == 10, dirtyMatches::add);
+            assertEquals(java.util.List.of(0, 9), dirtyMatches);
+
+            // Verify fromColdSectionFrameWithBaseAndIndex retains baseFrame so evictCompactBaseIndexToColdBaseFrame is O(1)
+            LcaSectionBacking withBase = LcaSectionBacking.fromColdSectionFrameWithBaseAndIndex(
+                    enc300.frameBytes, 0, id -> id != 0, id -> (id & 1) == 0, id -> false);
+            assertTrue(withBase.hasHydratedCompactBaseIndex());
+            assertTrue(withBase.evictCompactBaseIndexToColdBaseFrame());
+            assertTrue(withBase.isColdBaseFrameOnly());
+            assertFalse(withBase.hasHydratedCompactBaseIndex());
+            assertTrue(withBase.hydrateCompactBaseIndexIfNeeded());
+            assertTrue(withBase.hasHydratedCompactBaseIndex());
+            assertEquals(10, withBase.getStateId(9, 0, 0));
+
+            // Verify fromRuntimeVoxelsCold produces UNIFORM (0 B) and COLD_LCA (baseFrame-only) losslessly
+            int[] uniformVoxels = new int[4096];
+            java.util.Arrays.fill(uniformVoxels, 7);
+            LcaSectionBacking coldUniform = LcaSectionBacking.fromRuntimeVoxelsCold(
+                    uniformVoxels, id -> id != 0, id -> id == 7, id -> false);
+            assertTrue(coldUniform.isCleanUniform());
+            assertEquals(7, coldUniform.uniformStateId());
+            assertEquals(4096, coldUniform.nonEmptyBlockCount());
+            assertEquals(4096, coldUniform.tickingBlockCount());
+
+            int[] mixedVoxels = new int[4096];
+            java.util.Arrays.fill(mixedVoxels, 1);
+            mixedVoxels[0] = 0;
+            mixedVoxels[17] = 42;
+            mixedVoxels[4095] = 99;
+            LcaSectionBacking coldMixed = LcaSectionBacking.fromRuntimeVoxelsCold(
+                    mixedVoxels, id -> id != 0, id -> id == 42, id -> id == 99);
+            assertTrue(coldMixed.isColdBaseFrameOnly());
+            assertFalse(coldMixed.hasHydratedCompactBaseIndex());
+            assertEquals(4095, coldMixed.nonEmptyBlockCount());
+            assertEquals(1, coldMixed.tickingBlockCount());
+            assertEquals(1, coldMixed.tickingFluidCount());
+            assertTrue(coldMixed.hydrateCompactBaseIndexIfNeeded());
+            assertEquals(0, coldMixed.getStateId(0, 0, 0));
+            assertEquals(42, coldMixed.getStateId(1, 0, 1));
+            assertEquals(99, coldMixed.getStateId(15, 15, 15));
+            assertEquals(1, coldMixed.getStateId(5, 5, 5));
+        }
+    }
+
+    @Test
+    @DisplayName("Off-heap Mode A backing 1st-write cold-base reads use lazy R5b index and spill int[8] -> int[32]")
+    void offHeapModeAFirstWriteUsesLazyR5bIndexAndSpillsInt8ToHash32() throws Exception {
+        int[] voxels = new int[4096];
+        java.util.Arrays.fill(voxels, 10);
+        for (int i = 0; i < 64; i += 3) {
+            voxels[i] = 20;
+        }
+        voxels[4095] = 30;
+        LcaModeABlockSection encoded = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+        byte[] payload = encoded.blockPayloadRaw();
+        java.nio.ByteBuffer direct = java.nio.ByteBuffer.allocateDirect(payload.length);
+        direct.put(payload);
+        LcaModeABlockSection.OffHeapModeASlice slice = LcaModeABlockSection.validateAndSlicePayloadFromBuffer(
+                direct,
+                0,
+                payload.length,
+                encoded.curveId(),
+                encoded.blockMode(),
+                encoded.octreeMask64(),
+                encoded.paletteRuntimeIds(),
+                null);
+        LcaSectionBacking backing = LcaSectionBacking.fromOffHeapModeASlice(
+                slice, id -> id != 0, id -> id == 30, id -> false);
+
+        // 1st write into occupied octant returns exact cold-base prior state via lazy R5b index
+        int prev0 = backing.setAndGetPreviousStateId(0, 0, 0, 99, 1L, null);
+        assertEquals(20, prev0);
+        assertEquals(99, backing.getStateId(0, 0, 0));
+        assertEquals(LcaSectionBacking.STAGE_LINEAR_8, backing.overlayStage());
+        assertEquals(LcaSectionBacking.LINEAR_8_CAPACITY, backing.activeOverlayCapacity());
+
+        // Fill up to 8 unique dirty edits (stays in int[8])
+        for (int i = 1; i < 8; i++) {
+            int prev = backing.setAndGetPreviousStateId(i, 0, 0, 100 + i, 1L + i, null);
+            assertEquals(voxels[i], prev);
+            assertEquals(LcaSectionBacking.LINEAR_8_CAPACITY, backing.activeOverlayCapacity());
+        }
+        // 9th unique edit spills to 32-slot hash while preserving all 9 edits
+        int prev8 = backing.setAndGetPreviousStateId(8, 0, 0, 108, 10L, null);
+        assertEquals(voxels[8], prev8);
+        assertEquals(LcaSectionBacking.STAGE_HASH_64, backing.overlayStage());
+        assertEquals(LcaSectionBacking.HASH_32_CAPACITY, backing.activeOverlayCapacity());
+        assertEquals(99, backing.getStateId(0, 0, 0));
+        for (int i = 1; i <= 8; i++) {
+            assertEquals(100 + i, backing.getStateId(i, 0, 0));
         }
     }
 }
