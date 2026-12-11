@@ -31,9 +31,9 @@ java {
 dependencies {
     implementation(project(':resource:LeafAnvil:leafanvil-common')) { transitive = false }
     api(project(':resource:LeafAnvil:leafanvil-paper')) { transitive = false }
-    implementation project(':anvil-api')
-    implementation project(':bit-api')
-    implementation project(':server-api')
+    implementation "io.github.leafcraftdev:anvil-api:1.0.3"
+    implementation "io.github.leafcraftdev:bit-api:1.0.0"
+    implementation "io.github.leafcraftdev:server-api:1.0.0"
 
     if (findProject(':resource:LeafAnvil:leafanvil-fabric') != null) {
         api(project(':resource:LeafAnvil:leafanvil-fabric')) { transitive = false }
@@ -48,7 +48,7 @@ processResources {
         include 'LICENSE-MIT'
         into 'META-INF/leafanvil-net'
     }
-    from("${rootProject.projectDir}/api/anvil-api/docs") {
+    from("${rootProject.projectDir}/docs/sdk/anvil-api/docs") {
         include 'ICD.md'
         into 'META-INF/leafanvil-net'
     }

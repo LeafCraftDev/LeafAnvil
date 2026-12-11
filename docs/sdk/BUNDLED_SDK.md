@@ -1,6 +1,6 @@
 # Bundled SDK & Addon APIs (`LeafAnvil`)
 
-`LeafAnvil` consumes the multi-platform LeafCraft SDK (`io.github.leafcraftdev:<module>:1.0.0`) as published Maven artifacts from `LeafCraftDev/MC`, shades the runtime classes into `LeafAnvil`, and re-exports them (`api` scope) so contributors and addon developers can use every module below without adding extra runtime dependencies.
+`LeafAnvil` consumes the multi-platform LeafCraft SDK (`io.github.leafcraftdev:<module>:<version>`) as published Maven artifacts from `LeafCraftDev/LeafSDK`, shades the runtime classes into `LeafAnvil`, and re-exports them (`api` scope) so contributors and addon developers can use every module below without adding extra runtime dependencies.
 
 - **IDE Javadoc & Sources:** Every published `io.github.leafcraftdev:<module>` artifact includes `-sources.jar`, `-javadoc.jar`, and embedded Markdown documentation under `META-INF/leaf-sdk/<module>/`.
 - **Local Repository Guides:** Every SDK module's `README.md` and ADRs are projected into [`docs/sdk/`](README.md) in this repository for immediate browsing and code search.
@@ -19,8 +19,8 @@
 | `config-bit-api` | `io.github.leafcraftdev:config-bit-api:1.0.0` | Yes (`api` + shaded) | Declarative YAML `@type` / `@range` / `@options` comment-directive schema validation (`DirectiveValidator`, `MessageKeyParity`). | [`docs/sdk/config-bit-api/README.md`](config-bit-api/README.md) |
 | `predict-api` | `io.github.leafcraftdev:predict-api:1.0.0` | Yes (`api` + shaded) | Online statistical estimators (`EwmaEstimator`, `BernoulliEstimator`), `AimdLimiter`, `BudgetPacer`, `WaterFillingAllocator`, and `UnitCurve`. | [`docs/sdk/predict-api/README.md`](predict-api/README.md) |
 | `metrics-api` | `io.github.leafcraftdev:metrics-api:1.0.0` | Yes (`api` + shaded) | Platform-portable TPS, MSPT, tick-budget utilization, heap, and Folia regional telemetry SPI (`Metrics`, `MetricsSnapshot`). | [`docs/sdk/metrics-api/README.md`](metrics-api/README.md) |
-| `anvil-api` | `io.github.leafcraftdev:anvil-api:1.0.0` | Yes (`api` + shaded) | Off-tick read-only `.mca` / `.linear` region-file decoder (`RegionFileReader`, `AnvilReader`) and selective NBT column probes. | [`docs/sdk/anvil-api/README.md`](anvil-api/README.md) |
+| `anvil-api` | `io.github.leafcraftdev:anvil-api:1.0.3` | Yes (`api` + shaded) | Off-tick read-only `.mca` / `.linear` region-file decoder (`RegionFileReader`, `AnvilReader`) and selective NBT column probes. | [`docs/sdk/anvil-api/README.md`](anvil-api/README.md) |
 
 ## Full SDK Catalog
 
-See [`docs/sdk/README.md`](README.md) for the complete 5-layer architecture overview across all 16 SDK modules.
+See [`docs/sdk/README.md`](README.md) for the complete 5-layer architecture overview across all 17 SDK modules.
