@@ -66,6 +66,7 @@ import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
@@ -148,7 +149,33 @@ public final class DirectLcaChunkActivator {
             SerializableChunkData data,
             LcaSectionBacking[] backings,
             DirectOffHeapLoadCarrier carrier
-    ) {}
+    ) {
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof DirectParseResult other)) {
+                return false;
+            }
+            return Objects.equals(data, other.data)
+                    && Arrays.equals(backings, other.backings)
+                    && Objects.equals(carrier, other.carrier);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(data, carrier);
+            return 31 * result + Arrays.hashCode(backings);
+        }
+
+        @Override
+        public String toString() {
+            return "DirectParseResult[data=" + data
+                    + ", backings=" + Arrays.toString(backings)
+                    + ", carrier=" + carrier + "]";
+        }
+    }
 
     private static final LcaDecodedChunkMeta.DirectNbtBuilder<CompoundTag, ListTag> MOJANG_NBT_BUILDER =
             new LcaDecodedChunkMeta.DirectNbtBuilder<>() {

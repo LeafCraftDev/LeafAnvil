@@ -54,6 +54,32 @@ public final class LeafAnvilPrioritizedDictionary {
             String[] canonicalBlockStates,
             String[] canonicalBiomes
     ) {
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof Snapshot other)) {
+                return false;
+            }
+            return version == other.version
+                    && Arrays.equals(canonicalBlockStates, other.canonicalBlockStates)
+                    && Arrays.equals(canonicalBiomes, other.canonicalBiomes);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Integer.hashCode(version);
+            result = 31 * result + Arrays.hashCode(canonicalBlockStates);
+            return 31 * result + Arrays.hashCode(canonicalBiomes);
+        }
+
+        @Override
+        public String toString() {
+            return "Snapshot[version=" + version
+                    + ", canonicalBlockStates=" + Arrays.toString(canonicalBlockStates)
+                    + ", canonicalBiomes=" + Arrays.toString(canonicalBiomes) + "]";
+        }
     }
 
     public LeafAnvilPrioritizedDictionary() {

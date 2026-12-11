@@ -2,68 +2,43 @@
 
 ![LeafAnvil: 50% smaller worlds, 15.5x faster shutdown saves, and 4-tier bit-rot self-healing](docs/assets/leafanvil-header-banner.png)
 
-Multi-loader world save format plugin & mod (`LeafAnvil-<version>.jar`) for **Paper**, **Folia**, **Spigot**, **Fabric**, and **NeoForge** ([`leafanvil-ADR-001`](docs/adr/leafanvil-ADR-001-Multi-Loader-lca-world-storage-and-bytecode-interceptor.md), [`leafanvil-ADR-002`](docs/adr/leafanvil-ADR-002-in-memory-lca-chunk-representation-and-dirty-overlay-compaction.md), [`leafanvil-ADR-003`](docs/adr/leafanvil-ADR-003-negotiated-lca-chunk-network-streaming-and-delta-sync.md), [`anvil-api-ADR-002`](../../api/anvil-api/docs/adr/anvil-api-ADR-002-multi-format-region-support.md), [`anvil-api-ADR-003`](../../api/anvil-api/docs/adr/anvil-api-ADR-003-hilbert-roaring-gray-chunk-archive.md)).
+**Drop-in `.lca` (LeafCraft Anvil) world storage plugin & mod for Paper, Folia, Spigot, Fabric, and NeoForge (`1.20+` – `26.3`).**
 
-Binds the server's world storage (`region/`, `entities/`, and `poi/`) to **`.lca` (LeafCraft Anvil)** at runtime:
-- **Runtime `RegionFileStorage` & Moonrise bytecode interception (`NmsRegionStorageInterceptor`):** Generates JVM bytecode subclasses for `Long2ObjectLinkedOpenHashMap` (`$$LeafAnvilCacheBridge`) and `RegionFile` (`$$LeafAnvilRfBridge`) at runtime so all chunk (`region/`), entity (`entities/`), and POI (`poi/`) reads, stream writes, Moonrise `ByteBuffer` writes, existence checks, clears, flushes, and closes route through disk-backed `.lca` (`LcaRegionFileStorage` / `LcaLiveArchive`).
-- **On-open `.mca` / `.linear` -> `.lca` migration:** Transcodes existing `.mca` or `.linear` region files on first access via atomic `.lca.tmp` -> `.lca` rename while preserving the original file as `.mca.bak` (or `.linear.bak`).
-- **Reversible `.lca <-> .mca` conversion, `256B` CoW slab compaction & 4-tier SEC-DED recovery:** Provides `/leafanvil` (alias `/lca`) commands for status inspection, asynchronous batch world conversion (`lca` <-> `mca`), free-slab compaction (`compact`), 4-tier bit-rot recovery (`heal`), and configuration reload (`reload`).
-- **Zero-copy off-heap Mode A I/O, prioritized dynamic dictionaries & 0-client residency gate (`anvil-api-ADR-007`, `DirectLcaChunkActivator`, `PaperDirectLcaHydrator`, `LeafAnvilPrioritizedDictionary`):** Binds clean Mode A chunks directly over off-heap `DirectByteBuffer` read-ahead slabs with inline `CBIT T5/T6/T6b` verification and single-pass `paletteVoxelCounts`, passes clean off-heap sections verbatim into vectored `FileChannel.write(ByteBuffer[])` gather-writes on save (`writeFreshChunkDirectOffHeapModeA`), resolves palettes via an observation-driven dynamic dictionary, and skips post-write residency read-backs when zero `LCA_NET_V1` or `LeafShard` consumers are active.
-- **Zero-translation `.lca` wire streaming & [`LeafShard`](../LeafShard/README.md) inter-server `LCAS` delta foundation (`LcaInMemoryChunkCoordinator`, `LcaWireStreamProtocol`):** Tracks loaded sections as `.lca` `(baseFrame, dirtyOverlay)` slices (`LcaSectionBacking`) with `SEC-DED-64` baseline syndromes (`leafanvil-ADR-002`, `leafanvil-ADR-003`). While heap-neutral on live servers in practice (since NMS/Moonrise `LevelChunkSection` state coexists in JVM heap), keeping every loaded chunk continuously staged in `.lca` delta form cuts negotiated client chunk bandwidth by `65%–78%` (`95%+` on revisit) and directly powers **[`LeafShard`](../LeafShard/README.md)**'s `4-byte`-per-block `LCAS` (`0x4C434153`) cross-server `10-chunk` Halo mesh.
+LeafAnvil replaces vanilla `.mca` region storage in memory at startup across `region/` (terrain), `entities/` (mobs), and `poi/` (villager beds, job sites, portals) — no custom server fork required. Existing plugins and mods (`Chunky`, `WorldEdit` / `FAWE`, `C2ME`, `BlueMap`, `Dynmap`, `squaremap`, `CoreProtect`, custom world generators, and [`LeafRTP`](../LeafRTP/README.md)) work without changes.
+
+- **~50% smaller worlds** (`2,527.9 MB` -> `1,269.8 MB` in Mode B) and up to **`15.5x` faster shutdown saves** (`5.5 s` vs `86.1 s` on Paper).
+- **Zero region-hop chunk stalls:** streams `4,894–5,398 live chunks/s` across `4,096` regions (`23x–35x` higher live chunk I/O than `.mca`) with `4.0x–4.5x` less main-thread CPU per chunk.
+- **Safe & reversible:** preserves original `.mca` / `.linear` files as `.bak` on migration, writes modified chunks copy-on-write, repairs bit rot across 4 self-healing tiers, and converts back to vanilla `.mca` at any time with one command (`/leafanvil convert world=all format=mca`) or the MIT-licensed [`anvil-api`](../../api/anvil-api/README.md) CLI.
+- **Optional client bandwidth savings:** pair with the free MIT-licensed `LeafAnvil-Net` companion jar to cut chunk network bandwidth by `65%–78%` (`95%+` on revisit), or power [`LeafShard`](../LeafShard/README.md) cross-server border sync.
 
 ---
 
-## Runtime Architecture & Multi-Loader Interception
+## Quick Start
 
-### 1. `RegionFileStorage` Discovery & Bytecode Bridge (`NmsRegionStorageInterceptor`)
-- **Recursive Multi-Folder Storage Discovery:** Inspects `CraftWorld` / `ServerLevel` handles up to depth 5 across both vanilla (`ChunkMap`, `ChunkSource`, `PersistentEntitySectionManager`, `EntityPersistentStorage`, `EntityStorage`, `PoiManager`, `SectionStorage`, `SimpleRegionStorage`, `IOWorker`) and Paper/Folia Moonrise (`RegionFileIO`, `DataController`, `ChunkTaskScheduler`) holder hierarchies, intercepting all three storage instances per dimension:
-  - `region/` (`STORAGE_KIND_REGION_VOXEL = 0`)
-  - `entities/` (`STORAGE_KIND_ENTITIES = 1`)
-  - `poi/` (`STORAGE_KIND_POI = 2`)
-- **Live Dimension Path Resolution (`resolveDimensionDirectory`):** Extracts the true on-disk dimension root directly from the live `RegionFileStorage.folder` parent path, supporting both classic dimension folders (`world/`, `DIM-1/`, `DIM1/`) and Minecraft `26.1+` unified `dimensions/<namespace>/<dimension>/` directory trees.
-- **Pre-Open Flush & Moonrise Miss-Set Reset:** On attachment, flushes and closes any vanilla `RegionFile` instances opened prior to hook installation and clears Moonrise's `nonExistingRegionFiles` (`LongLinkedOpenHashSet`) so newly created or lazily migrated `r.<x>.<z>.lca` files are never masked by cached misses.
-- **Generated JVM Classfile Bridges (`Java 17` bytecode version `61`):**
-  1. `$$LeafAnvilCacheBridge` extends the server's `Long2ObjectLinkedOpenHashMap` and overrides `getAndMoveToFirst(long)` and `get(long)` to populate and return per-region `$$LeafAnvilRfBridge` instances via `CacheController`.
-  2. `$$LeafAnvilRfBridge` extends `net.minecraft.world.level.chunk.storage.RegionFile` (instantiated via `Unsafe.allocateInstance` with Moonrise fields `version = VERSION_NONE` / ID `3`, `info = RegionStorageInfo`, `recalculateCount = AtomicInteger(0)`, `oversized = byte[1024]`, and `path = r.<rx>.<rz>.lca` pre-initialized) and overrides:
-     - `getChunkDataInputStream(ChunkPos)` -> `LcaRegionFileStorage#getChunkDataInputStream`
-     - `getChunkDataOutputStream(ChunkPos)` -> `LcaRegionFileStorage#getChunkDataOutputStream`
-     - `write(ChunkPos, ByteBuffer)` -> `NmsRegionStorageInterceptor#onWriteByteBuffer` (intercepts Moonrise direct `ByteBuffer` chunk writes, decoding compression IDs `1` GZIP, `2` Zlib/Deflate, and `3` uncompressed before committing via `writeChunkNbtBytes`)
-     - `doesChunkExist(ChunkPos)` / `hasChunk(ChunkPos)` -> `LcaRegionFileStorage#doesChunkExist`
-     - `clear(ChunkPos)` -> `LcaRegionFileStorage#removeChunk`
-     - `flush()` -> `LcaRegionFileStorage#flushRegion`
-     - `close()` -> `LcaRegionFileStorage#closeRegion`
-     - `getPath()` -> `r.<rx>.<rz>.lca`
-     - `getRecalculateCount()` -> `0`
+**Requirements:** Paper or Spigot `1.20+`, Folia `1.21+`, Fabric `26.1+`, or NeoForge `26.1+`. Java `17+` (Java `21+` on `1.20.5+`, Java `25` on `26.x`).
 
-### 2. Platform Lifecycle Wiring
-| Platform | Entry Point | Lifecycle Events Hooked | Config Directory |
-| :--- | :--- | :--- | :--- |
-| **Paper / Folia / Spigot** | `PaperLeafAnvilPlugin` (`load: STARTUP`, `folia-supported: true`) | `WorldInitEvent` (`LOWEST`), `WorldLoadEvent` (`LOWEST`), `onEnable` world sweep, `WorldSaveEvent` (`flushWorld`), `WorldUnloadEvent` (`detachWorld`), `onDisable` (`flushAll`) | `plugins/LeafAnvil/` |
-| **Fabric** | `FabricLeafAnvilMod` (`ModInitializer`) | `ServerLifecycleEvents.SERVER_STARTING`, `ServerLifecycleEvents.SERVER_STARTED`, `ServerTickEvents.START_SERVER_TICK` (dynamic dimension guard), `SERVER_STOPPING` (`flushAll`), `SERVER_STOPPED` (`close`) | `config/leafanvil/` |
-| **NeoForge** | `NeoForgeLeafAnvilMod` (`@Mod("leafanvil")`) | `LevelEvent.Load`, `ServerStartedEvent`, `LevelEvent.Save` (`flushWorld`), `LevelEvent.Unload` (`detachWorld`), `ServerStoppingEvent` (`flushAll`), `ServerStoppedEvent` (`close`) | `config/leafanvil/` |
+1. **Install:** Drop `LeafAnvil-<version>.jar` into `plugins/` (Paper, Spigot, Folia) or `mods/` (Fabric, NeoForge) and start the server.
+2. **Verify:** Run `/leafanvil status` (or `/lca status`) and confirm `attachedWorlds` lists your loaded worlds (`3` intercepted stores per dimension: terrain, entities, and POIs).
+3. **Migrate (automatic or bulk):** Existing `.mca`, `.linear`, and `.b_linear` regions migrate automatically as chunks open (keeping `.bak` backups). To convert everything upfront in the background — for example right after `Chunky` pre-generation — run:
+   ```text
+   /leafanvil convert world=all format=lca
+   ```
 
-### 3. Bounded LRU Region Cache & Page-Cache Eviction (`LcaRegionFileStorage`)
-- Maintains an access-ordered LRU cache of up to `DEFAULT_MAX_OPEN_REGIONS = 256` open `LcaLiveArchive` handles per storage folder (`region/`, `entities/`, `poi/`).
-- When an open region is evicted from the LRU cache, `LcaLiveArchive#closeWithoutForce()` writes the trailing `"LCA1_END"` footer canary and closes the `FileChannel` without issuing a blocking hardware `channel.force(false)` (`fsync`) syscall (as positional `FileChannel#write` updates are already resident in the OS page cache). Hardware `fsync` on `flush()` can be enabled explicitly via `-Dleafanvil.fsync=true`.
-
-### 4. In-Memory `.lca` Section Tracking & Zero-Translation Wire / `LeafShard` Streaming (`leafanvil-ADR-002`, `leafanvil-ADR-003`)
-- **In-Memory `(baseFrame, dirtyOverlay)` Coordination (`LcaSectionBacking` & `LcaInMemoryChunkCoordinator`):** Pairs each loaded section's `.lca` `baseFrame` slice with an L1-resident open-addressed `int[16..64]` `dirtyOverlay` (`entry32 = ((pos12 + 1) << 19) | (stateId19 & 0x7FFFF)`), `dirtySectionBitmask32`, and 64-bit Extended Hamming `(72, 64)` `baselineSecDed64` syndrome. In live multi-platform server benchmarks (Table 3 below), this tracking coexists alongside NMS/Moonrise `LevelChunkSection` state and does **not** reduce total server JVM RAM; instead, its primary production payoff is eliminating main-thread voxel/NBT transcoding on outbound network paths.
-- **Negotiated Server-to-Client `.lca` Batch Streaming (`LcaWireStreamProtocol`, `LCA_NET_V1`):** Streams paced `LCD2`-compressed `.lca` chunk batches (`leafanvil:lca_chunk_batch`, `~1.5–3.2 KiB/chunk` vs `~6–14 KiB` vanilla `Zlib`) and `lastUpdateTick` + `SEC-DED` revisit deltas (`2 B` `EntryCleanAck` or `EntryPatchDelta`, `95%–99%` revisit bandwidth reduction) with proxy-safe RFC 1951 `Deflater.NO_COMPRESSION` framing (`CAP_PROXY_SAFE_STORED_ZLIB`).
-- **Inter-Server `LCAS` (`0x4C434153`) Delta Export Powering [`LeafShard`](../LeafShard/README.md):** Exposes `LcaInMemoryChunkCoordinator#exportDirtyChunkDeltasForInterServerSync` and `InterServerChunkUpdatePayload` (`0x4C434153`), allowing [`LeafShard`](../LeafShard/README.md) (`leafshard-ADR-001`..`003`) to replicate `10-chunk` cross-border Halo rings across peer server nodes at `4 bytes` per modified voxel (`EntryPatchDelta`) and `~1.5–3.2 KiB` `EntryFullChunk` refills with zero main-thread NBT serialization.
+**Clean uninstall / rollback to vanilla `.mca`:** Run `/leafanvil convert world=all format=mca`, wait for the console completion message, stop the server, and remove `LeafAnvil-<version>.jar`.
 
 ---
 
 ## Commands & Permissions (`/leafanvil`, alias `/lca`)
 
-Built on `CommandsAPI` (`commands-api-ADR-001`) using `key=value` parameters. All commands require permission `leafanvil.admin` (default: `op`, permission level `4` on Fabric/NeoForge). Batch operations (`convert`, `compact`, `heal`) execute asynchronously off the main tick thread (`REQ-RTP-S-005`) behind a single-flight busy guard (`REQ-RTP-S-007`).
+All commands require permission `leafanvil.admin` (default: `op`, permission level `4` on Fabric/NeoForge). Batch operations (`convert`, `compact`, `heal`) run asynchronously off the main tick thread, one task at a time.
 
 | Command | Parameters | Description |
 | :--- | :--- | :--- |
-| `/leafanvil` *(or `/leafanvil status`, `/lca status`)* | *(none)* | Displays `.lca` runtime state (`enabled`, `autoMigrate`, `modeB`, `attachedWorlds`, `bitHealth`) and per-world counters (`openRegions`, `migrated`, `dimensionDirectory`). |
-| `/leafanvil bit` *(or `/lca bit`)* | *(none)* | Executes the `[LCA bit]` Built-In Test suite (`LCA_CODEC_WIRE_PBIT`, `LCA_DISK_STORAGE_COMPAT`, `LCA_SECTION_BRIDGE_COMPAT`, `LCA_NETWORK_CARRIER_COMPAT`). |
-| `/leafanvil convert` | `[world=<name\|all>] [format=<lca\|mca>]` | Flushes target world sessions and asynchronously transcodes all region files (`region/`, `entities/`, `poi/`, including `DIM-1`, `DIM1`, and `26.1+` `dimensions/<ns>/<dim>/`) to `.lca` (`format=lca`, default) or back to vanilla `.mca` (`format=mca`). |
-| `/leafanvil compact` | `[world=<name\|all>]` | Compacts open `.lca` region files whose `256B` free-slab fragmentation ratio exceeds `compact-fragmentation-threshold` and flushes them to disk. |
-| `/leafanvil heal` | `[world=<name\|all>]` | Flushes target worlds and runs the 4-tier `.lca` SEC-DED + self-describing `256B` slab reverse-scan + section `octreeOccupancyMask64` quarantine bit-rot healer across all `r.<x>.<z>.lca` files. |
+| `/leafanvil` *(or `/leafanvil status`, `/lca status`)* | *(none)* | Shows `.lca` runtime status (`enabled`, `autoMigrate`, compression mode, attached worlds, and self-test health) plus per-world region counters. |
+| `/leafanvil bit` *(or `/lca bit`)* | *(none)* | Runs the built-in self-test suite (codec, disk storage, section bridge, and network carrier checks). |
+| `/leafanvil convert` | `[world=<name\|all>] [format=<lca\|mca>]` | Flushes open regions and asynchronously converts all world stores (`region/`, `entities/`, `poi/`, including Nether, End, and `26.1+` `dimensions/`) to `.lca` (default) or back to vanilla `.mca`. |
+| `/leafanvil compact` | `[world=<name\|all>]` | Reclaims fragmented free space in open `.lca` region files that exceed `compact-fragmentation-threshold` and flushes them to disk. |
+| `/leafanvil heal` | `[world=<name\|all>]` | Flushes target worlds and runs the 4-tier bit-rot scanner and repair pass across all `r.<x>.<z>.lca` files. |
 | `/leafanvil reload` | *(none)* | Reloads `config.yml` and `messages.yml` from disk. |
 
 ---
@@ -74,21 +49,21 @@ Built on `CommandsAPI` (`commands-api-ADR-001`) using `key=value` parameters. Al
 ```yaml
 # LeafAnvil (.lca LeafCraft Anvil World Save Format Plugin & Mod)
 enabled: true
-# Automatically transcode existing .mca / .linear / .b_linear regions to .lca on first open
+# Automatically convert existing .mca / .linear / .b_linear regions to .lca on first open
 auto-migrate-legacy: true
-# Preserve original .mca / .linear / .b_linear files as .bak after migration
+# Keep original .mca / .linear / .b_linear files as .bak after migration
 backup-migrated-legacy-files: true
-# Pure-Java LCD2 (0x4C44 Atomic Dictionary + 12-bit Huffman) Mode B compression level for .lca chunk bodies (1 = default Mode B LCD2 with SEC-DED header parity; 0 = Mode A zero-LZ direct slabs)
+# Pure-Java compression mode: 1 = Mode B (default, smallest disk size with built-in header parity); 0 = Mode A (uncompressed direct slabs for lowest read latency)
 lcd2-level: 1
-# Free-slab fragmentation ratio triggering automatic compaction on region close
+# Fragmentation ratio that triggers automatic compaction when a region closes
 compact-fragmentation-threshold: 0.35
 # Default Minecraft DataVersion for newly created empty region headers
 default-data-version: 4671
 ```
 
-### `messages.yml` (`REQ-RTP-S-007`)
+### `messages.yml`
 ```yaml
-# LeafAnvil configurable user feedback messages (REQ-RTP-S-007)
+# LeafAnvil configurable command feedback messages
 busy: "[LeafAnvil] Another storage task is currently running; please wait."
 invalid-command: "[LeafAnvil] Invalid command or parameter: %arg%"
 no-permission: "[LeafAnvil] You do not have permission to execute this command."
@@ -96,20 +71,54 @@ no-permission: "[LeafAnvil] You do not have permission to execute this command."
 
 ---
 
-## `.lca` (LeafCraft Anvil) Data Format Specification ([`api/anvil-api/docs/ICD.md`](../../api/anvil-api/docs/ICD.md))
+## Technical Architecture & `.lca` Specification
 
-> **Single Canonical Specification (`api/anvil-api/docs/ICD.md`, MIT):** The byte-level Interface Control Document (**[`api/anvil-api/docs/ICD.md`](../../api/anvil-api/docs/ICD.md)**, `LCA-ICD-3.0`, routed from [`docs/ICD.md`](docs/ICD.md)) is the single canonical source of truth for all `.lca` header layouts, bitfields, 3D space-filling curve equations, `ChunkPatchTail` (`0x4000`) delta framing, `extFlags` (`0x8000`) O(1) residual sub-streams, checksum/Hamming parity formulas, and legacy `0x0002` lookup tables. It is licensed under the MIT License, packaged inside `LeafAnvil-<version>.jar` (`docs/ICD.md` and `META-INF/leafanvil/ICD.md`), and extracted to `<plugin-or-mod-config-dir>/ICD.md` on server startup.
+> **Open Format Specification (`MIT`):** The byte-level `.lca` specification ([`api/anvil-api/docs/ICD.md`](../../api/anvil-api/docs/ICD.md), `LCA-ICD-3.0`, routed from [`docs/ICD.md`](docs/ICD.md)) and standalone Java codec ([`api/anvil-api`](../../api/anvil-api/README.md)) are MIT-licensed. `ICD.md` is also bundled inside `LeafAnvil-<version>.jar` and extracted to `<config-dir>/ICD.md` on startup.
 
-Defined in `api/anvil-api` (`io.github.dailystruggle.anvil.LcaRegionReader`, `LcaRegionWriter`, `LcaSectionCodec`, `LcaRegionFileStorage`, and [`anvil-api-ADR-003`](../../api/anvil-api/docs/adr/anvil-api-ADR-003-hilbert-roaring-gray-chunk-archive.md)), `.lca` (LeafCraft Anvil) stores region data in `256-byte` Copy-on-Write (`CoW`) sub-slabs using either `Mode A` (`0-LZ` uncompressed section containers) or `Mode B` (uncompressed header + `SEC-DED` parity + pure-Java `LCD2` `0x4C44` Continuous Atomic Layer 2 Region Dictionary body).
+<details>
+<summary><b>Runtime interception, platform lifecycle wiring, and `.lca` binary layout (for contributors & engineers)</b></summary>
 
-| Layer / Mechanism | Summary | Canonical Spec Section in [`api/anvil-api/docs/ICD.md`](../../api/anvil-api/docs/ICD.md) |
+<br>
+
+### 1. `RegionFileStorage` Discovery & Bytecode Bridge (`NmsRegionStorageInterceptor`)
+- **Recursive Multi-Folder Storage Discovery:** Inspects `CraftWorld` / `ServerLevel` handles up to depth 5 across both vanilla (`ChunkMap`, `ChunkSource`, `PersistentEntitySectionManager`, `EntityPersistentStorage`, `EntityStorage`, `PoiManager`, `SectionStorage`, `SimpleRegionStorage`, `IOWorker`) and Paper/Folia Moonrise (`RegionFileIO`, `DataController`, `ChunkTaskScheduler`) holder hierarchies, intercepting all three storage instances per dimension:
+  - `region/` (`STORAGE_KIND_REGION_VOXEL = 0`)
+  - `entities/` (`STORAGE_KIND_ENTITIES = 1`)
+  - `poi/` (`STORAGE_KIND_POI = 2`)
+- **Live Dimension Path Resolution (`resolveDimensionDirectory`):** Extracts the true on-disk dimension root directly from the live `RegionFileStorage.folder` parent path, supporting both classic dimension folders (`world/`, `DIM-1/`, `DIM1/`) and Minecraft `26.1+` unified `dimensions/<namespace>/<dimension>/` directory trees.
+- **Pre-Open Flush & Moonrise Miss-Set Reset:** On attachment, flushes and closes any vanilla `RegionFile` instances opened prior to hook installation and clears Moonrise's `nonExistingRegionFiles` (`LongLinkedOpenHashSet`) so newly created or lazily migrated `r.<x>.<z>.lca` files are never masked by cached misses.
+- **Generated JVM Classfile Bridges (`Java 17` bytecode version `61`):**
+  1. `$$LeafAnvilCacheBridge` extends the server's `Long2ObjectLinkedOpenHashMap` and overrides `getAndMoveToFirst(long)` and `get(long)` to populate and return per-region `$$LeafAnvilRfBridge` instances via `CacheController`.
+  2. `$$LeafAnvilRfBridge` extends `net.minecraft.world.level.chunk.storage.RegionFile` (instantiated via `Unsafe.allocateInstance` with Moonrise fields `version = VERSION_NONE` / ID `3`, `info = RegionStorageInfo`, `recalculateCount = AtomicInteger(0)`, `oversized = byte[1024]`, and `path = r.<rx>.<rz>.lca` pre-initialized) and overrides `getChunkDataInputStream`, `getChunkDataOutputStream`, `write(ChunkPos, ByteBuffer)`, `doesChunkExist`/`hasChunk`, `clear`, `flush`, `close`, `getPath`, and `getRecalculateCount`.
+- **Zero-Copy Off-Heap Mode A I/O (`anvil-api-ADR-007`):** Binds clean Mode A chunks over off-heap `DirectByteBuffer` read-ahead slabs with inline `CBIT T5/T6/T6b` checks, passes clean off-heap sections into vectored `FileChannel.write(ByteBuffer[])` gather-writes, and skips post-write residency read-backs when zero `LCA_NET_V1` or `LeafShard` consumers are active.
+
+### 2. Platform Lifecycle Wiring
+| Platform | Entry Point | Lifecycle Events Hooked | Config Directory |
+| :--- | :--- | :--- | :--- |
+| **Paper / Folia / Spigot** | `PaperLeafAnvilPlugin` (`load: STARTUP`, `folia-supported: true`) | `WorldInitEvent` (`LOWEST`), `WorldLoadEvent` (`LOWEST`), `onEnable` world sweep, `WorldSaveEvent` (`flushWorld`), `WorldUnloadEvent` (`detachWorld`), `onDisable` (`flushAll`) | `plugins/LeafAnvil/` |
+| **Fabric** | `FabricLeafAnvilMod` (`ModInitializer`) | `ServerLifecycleEvents.SERVER_STARTING`, `ServerLifecycleEvents.SERVER_STARTED`, `ServerTickEvents.START_SERVER_TICK` (dynamic dimension guard), `SERVER_STOPPING` (`flushAll`), `SERVER_STOPPED` (`close`) | `config/leafanvil/` |
+| **NeoForge** | `NeoForgeLeafAnvilMod` (`@Mod("leafanvil")`) | `LevelEvent.Load`, `ServerStartedEvent`, `LevelEvent.Save` (`flushWorld`), `LevelEvent.Unload` (`detachWorld`), `ServerStoppingEvent` (`flushAll`), `ServerStoppedEvent` (`close`) | `config/leafanvil/` |
+
+### 3. Bounded LRU Region Cache & Page-Cache Eviction (`LcaRegionFileStorage`)
+- Maintains an access-ordered LRU cache of up to `DEFAULT_MAX_OPEN_REGIONS = 256` open `LcaLiveArchive` handles per storage folder (`region/`, `entities/`, `poi/`).
+- On LRU eviction, `LcaLiveArchive#closeWithoutForce()` writes the trailing `"LCA1_END"` footer canary and closes the `FileChannel` without issuing a blocking hardware `fsync` (positional writes are already in the OS page cache). Hardware `fsync` on `flush()` can be enabled via `-Dleafanvil.fsync=true`.
+
+### 4. In-Memory `.lca` Section Tracking & Wire / `LeafShard` Streaming (`leafanvil-ADR-002`, `leafanvil-ADR-003`)
+- **In-Memory `(baseFrame, dirtyOverlay)` Coordination (`LcaSectionBacking` & `LcaInMemoryChunkCoordinator`):** Pairs each loaded section's `.lca` `baseFrame` slice with an open-addressed `dirtyOverlay` and 64-bit Extended Hamming `(72, 64)` `SEC-DED` syndrome. In live benchmarks, this coexists alongside NMS/Moonrise `LevelChunkSection` state (heap-neutral) so outbound network paths avoid main-thread NBT transcoding.
+- **Negotiated Server-to-Client Streaming (`LCA_NET_V1`):** Streams `LCD2`-compressed `.lca` chunk batches (`~1.5–3.2 KiB/chunk` vs `~6–14 KiB` vanilla `Zlib`) and revisit deltas (`95%–99%` revisit bandwidth reduction) with proxy-safe RFC 1951 framing.
+- **Inter-Server `LCAS` (`0x4C434153`) Delta Export:** Feeds [`LeafShard`](../LeafShard/README.md)'s `10-chunk` cross-border Halo mesh at `4 bytes` per modified voxel.
+
+### 5. `.lca` Binary Layout Summary ([`api/anvil-api/docs/ICD.md`](../../api/anvil-api/docs/ICD.md))
+| Layer / Mechanism | Summary | Canonical Spec Section |
 | :--- | :--- | :--- |
-| **Layer 1: Superblock (`64 B`), Pointer Directory (`8 KiB`) & `SEC-DED` Table (`1 KiB`)** | `"LCA_V001"` superblock with 64-bit SplitMix checksum (`CBIT T2`), `uint64[1024]` lock-free pointer directory (`slabOffset35 \| codec1 \| exactByteLen20 \| generation8`), `256B` CoW free-slab allocator with 64-slot reader hazard pointers, and `1,024 B` Extended Hamming `(72, 64)` `SEC-DED` pointer syndromes. | [`Section 3`](../../api/anvil-api/docs/ICD.md#3-top-level-file-layout-rrxrzlca) & [`Section 4`](../../api/anvil-api/docs/ICD.md#4-layer-1-superblock-64-b-pointer-directory-8192-b--sec-ded-table-1024-b) |
-| **Layer 2: Chained Region Shared Dictionary (`0x2040`)** | Pre-allocated `256B`-aligned dictionary arena with `nextSegmentLinkTrailer` relative continuation pointers (`<= 64` segments, `CBIT T5`), downward-growing Extended Hamming `(72, 64)` `SEC-DED` dictionary syndromes, forward-indexed `LCD2` `384 B` 12-bit Canonical Huffman + cross-chunk byte pattern arena (`dictPatternArena`), and packed `RGBA8` material/tint metadata for map LODs. | [`Section 5`](../../api/anvil-api/docs/ICD.md#5-layer-2-chained-region-shared-dictionary-0x2040) & [`Section 5.3`](../../api/anvil-api/docs/ICD.md#53-mode-b-pattern-arena-dictpatternarena--384-byte-canonical-huffman-tables) |
-| **Layer 3a/b: Self-Describing `ChunkFrame`, Mode B (`LCD2` `0x4C44`), Order-Independent `sectionOffsets[N]` & Slab-Local Micro-Palette** | Uncompressed `ChunkFrame` header (`0x5800_0000 \| (chunkIdx << 16) \| DataVersion`), `Mode B` (`codec1 = 1`) header `SEC-DED` + `LCD2` (`0x4C44` `"LD"`) 3-stream (`lit`/`cmd`/`off`) Continuous Atomic Region Dictionary body wrapper, $O(1)$ inline uniform sections (`bit 15 == 1`, `0` body bytes), order-independent non-overlapping `SectionFrame` offsets (`relEnd_i`), and two-part Slab-Local Micro-Palette (`Part A` 1-byte static core block/biome tokens + $4^3$ `BiomeTemplate`s; `Part B` sparse property suffixes). | [`Section 6`](../../api/anvil-api/docs/ICD.md#6-layer-3-self-describing-chunkframe-header-mode-b-wrapper--section-directory), [`Section 6.2`](../../api/anvil-api/docs/ICD.md#62-mode-b-codec1--1-header-sec-ded-syndromes--continuous-atomic-region-dictionary-lcd2-body-decompression) & [`Section 9`](../../api/anvil-api/docs/ICD.md#9-static-core-lookup-tables-static_core_) |
-| **Layer 4: $16 \times 16 \times 16$ Non-Uniform `SectionFrame`** | 1-pass directional curve predictor (`00:YZX`, `01:H_3`, `10:Y+H_2`, `11:XZY`), 64-bit `octreeOccupancyMask64` (`CBIT T6b`) with octant/slab cursor domain compaction, per-state Delta-Roaring containers (`TAG_SINGLETON` `subTag 0..3`, `TAG_DELTA_RUN` `4\|4`, `5\|3`, `6\|2`, `7\|1`, `TAG_DELTA_ARRAY`, Word-Masked `TAG_BITMAP`), `FlatBitPack` ceiling, and 4-bitplane Reflected Binary Gray-code lighting (`SkyLight` on `Y+H_2`, `BlockLight` on `H_3`). | [`Section 7`](../../api/anvil-api/docs/ICD.md#7-layer-4-16-times-16-times-16-non-uniform-sectionframe-layout) |
-| **Layer 3c: Residual Tail, Heightmap Delta Streams, `ChunkPatchTail` (`0x4000`) & Extended O(1) Sub-Streams (`0x8000`)** | `uint16 boilerplateFlags16` (`bits 0..15`) eliding empty vanilla/Starlight lists, binary RLE + ZigZag delta `MOTION_BLOCKING_NO_LEAVES` and cross-heightmap delta streams, length-prefixed `ChunkPatchTail` (`0x4000`), `extFlags` (`0x8000`) O(1) columnar ticks (`0x01`/`0x02`), block entities (`0x04`), sparse `PostProcessing` (`0x08`), and dictionary-encoded `structures` (`0x10`), plus optional trailing Mojang NBT up to `residualRelEnd`. | [`Section 8`](../../api/anvil-api/docs/ICD.md#8-layer-3c-residual-tail-motion_blocking_no_leaves--boilerplateflags16) & [`Section 11.3`](../../api/anvil-api/docs/ICD.md#113-boilerplateflags16-bit-15-0x8000-extended-o1-residual-sub-streams-extflags) |
-| **Built-In Testing (`CBIT T1..T8`) & 4-Tier Bit-Rot Recovery (`/leafanvil heal`)** | Tier 1 Hamming `(72, 64)` `SEC-DED` pointer, Layer 2 dictionary & Mode B header healing (`< 10 ns`), Tier 2 self-describing `256B` slab reverse-scan (`0x5800_0000`), Tier 3 per-section `octreeOccupancyMask64` quarantine with `palette[0]` fallback, and Tier 4 4-epoch `CoW` prior-pointer rollback. | [`Section 10`](../../api/anvil-api/docs/ICD.md#10-reader--recovery-procedures) & [`BIT_CODES.md`](docs/dev/BIT_CODES.md) |
+| **Layer 1: Superblock (`64 B`), Pointer Directory (`8 KiB`) & `SEC-DED` Table (`1 KiB`)** | `"LCA_V001"` superblock with 64-bit SplitMix checksum (`CBIT T2`), `uint64[1024]` lock-free pointer directory, `256B` CoW free-slab allocator with 64-slot reader hazard pointers, and `1,024 B` Extended Hamming `(72, 64)` `SEC-DED` pointer syndromes. | [`Section 3`](../../api/anvil-api/docs/ICD.md#3-top-level-file-layout-rrxrzlca) & [`Section 4`](../../api/anvil-api/docs/ICD.md#4-layer-1-superblock-64-b-pointer-directory-8192-b--sec-ded-table-1024-b) |
+| **Layer 2: Chained Region Shared Dictionary (`0x2040`)** | Pre-allocated `256B`-aligned dictionary arena with relative continuation pointers (`<= 64` segments, `CBIT T5`), `SEC-DED` dictionary syndromes, `LCD2` `384 B` 12-bit Canonical Huffman + cross-chunk pattern arena, and packed `RGBA8` tint metadata. | [`Section 5`](../../api/anvil-api/docs/ICD.md#5-layer-2-chained-region-shared-dictionary-0x2040) & [`Section 5.3`](../../api/anvil-api/docs/ICD.md#53-mode-b-pattern-arena-dictpatternarena--384-byte-canonical-huffman-tables) |
+| **Layer 3a/b: Self-Describing `ChunkFrame`, Mode B (`LCD2`) & Slab-Local Micro-Palette** | Uncompressed `ChunkFrame` header, `Mode B` (`codec1 = 1`) header `SEC-DED` + `LCD2` (`0x4C44`) 3-stream body wrapper, O(1) inline uniform sections, order-independent `SectionFrame` offsets, and two-part Slab-Local Micro-Palette. | [`Section 6`](../../api/anvil-api/docs/ICD.md#6-layer-3-self-describing-chunkframe-header-mode-b-wrapper--section-directory), [`Section 6.2`](../../api/anvil-api/docs/ICD.md#62-mode-b-codec1--1-header-sec-ded-syndromes--continuous-atomic-region-dictionary-lcd2-body-decompression) & [`Section 9`](../../api/anvil-api/docs/ICD.md#9-static-core-lookup-tables-static_core_) |
+| **Layer 4: $16 \times 16 \times 16$ Non-Uniform `SectionFrame`** | 1-pass directional curve predictor (`YZX`, `H_3`, `Y+H_2`, `XZY`), 64-bit `octreeOccupancyMask64`, per-state Delta-Roaring containers, `FlatBitPack` ceiling, and 4-bitplane Reflected Binary Gray-code lighting. | [`Section 7`](../../api/anvil-api/docs/ICD.md#7-layer-4-16-times-16-times-16-non-uniform-sectionframe-layout) |
+| **Layer 3c: Residual Tail, Heightmap Deltas & Extended Sub-Streams** | `boilerplateFlags16` eliding empty vanilla/Starlight lists, delta-encoded heightmaps, `ChunkPatchTail` (`0x4000`), `extFlags` (`0x8000`) O(1) columnar ticks, block entities, sparse `PostProcessing`, dictionary-encoded `structures`, and optional trailing NBT. | [`Section 8`](../../api/anvil-api/docs/ICD.md#8-layer-3c-residual-tail-motion_blocking_no_leaves--boilerplateflags16) & [`Section 11.3`](../../api/anvil-api/docs/ICD.md#113-boilerplateflags16-bit-15-0x8000-extended-o1-residual-sub-streams-extflags) |
+| **Built-In Testing (`CBIT T1..T8`) & 4-Tier Bit-Rot Recovery (`/leafanvil heal`)** | Tier 1 Hamming `(72, 64)` `SEC-DED` healing (`< 10 ns`), Tier 2 self-describing `256B` slab reverse-scan, Tier 3 per-section quarantine with `palette[0]` fallback, and Tier 4 4-epoch `CoW` prior-pointer rollback. | [`Section 10`](../../api/anvil-api/docs/ICD.md#10-reader--recovery-procedures) & [`BIT_CODES.md`](docs/dev/BIT_CODES.md) |
+
+</details>
 
 ---
 
