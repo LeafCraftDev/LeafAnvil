@@ -19,7 +19,7 @@
 | `config-bit-api` | `io.github.leafcraftdev:config-bit-api:1.0.0` | Yes (`api` + shaded) | Declarative YAML `@type` / `@range` / `@options` comment-directive schema validation (`DirectiveValidator`, `MessageKeyParity`). | [`docs/sdk/config-bit-api/README.md`](config-bit-api/README.md) |
 | `predict-api` | `io.github.leafcraftdev:predict-api:1.0.0` | Yes (`api` + shaded) | Online statistical estimators (`EwmaEstimator`, `BernoulliEstimator`), `AimdLimiter`, `BudgetPacer`, `WaterFillingAllocator`, and `UnitCurve`. | [`docs/sdk/predict-api/README.md`](predict-api/README.md) |
 | `metrics-api` | `io.github.leafcraftdev:metrics-api:1.0.0` | Yes (`api` + shaded) | Platform-portable TPS, MSPT, tick-budget utilization, heap, and Folia regional telemetry SPI (`Metrics`, `MetricsSnapshot`). | [`docs/sdk/metrics-api/README.md`](metrics-api/README.md) |
-| `anvil-api` | `io.github.leafcraftdev:anvil-api:1.0.4` | Yes (`api` + shaded) | Off-tick read-only `.mca` / `.linear` region-file decoder (`RegionFileReader`, `AnvilReader`) and selective NBT column probes. | [`docs/sdk/anvil-api/README.md`](anvil-api/README.md) |
+| `anvil-api` | `io.github.leafcraftdev:anvil-api:1.0.5` | Yes (`api` + shaded) | Off-tick read-only `.mca` / `.linear` region-file decoder (`RegionFileReader`, `AnvilReader`) and selective NBT column probes. | [`docs/sdk/anvil-api/README.md`](anvil-api/README.md) |
 
 ## Full SDK Catalog
 

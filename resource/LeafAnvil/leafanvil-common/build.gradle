@@ -11,7 +11,7 @@ java {
 }
 
 dependencies {
-    api "io.github.leafcraftdev:anvil-api:1.0.4"
+    api "io.github.leafcraftdev:anvil-api:1.0.5"
     api "io.github.leafcraftdev:server-api:1.0.0"
     api "io.github.leafcraftdev:yaml-api:1.0.1"
     api "io.github.leafcraftdev:units-api:1.0.1"
