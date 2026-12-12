@@ -35,7 +35,7 @@ dependencies {
     if (findProject(':resource:LeafAnvil:leafanvil-fabric') != null) {
         api(project(':resource:LeafAnvil:leafanvil-fabric')) { transitive = false }
         implementation(project(':fabric:fabric-common-unobf')) { transitive = false }
-        implementation(project(':effects-api:effects-api-fabric-unobf')) { transitive = false }
+        implementation("io.github.leafcraftdev:effects-api-fabric-unobf:1.0.0") { transitive = false }
     }
     if (findProject(':resource:LeafAnvil:leafanvil-neoforge') != null) {
         api(project(':resource:LeafAnvil:leafanvil-neoforge')) { transitive = false }

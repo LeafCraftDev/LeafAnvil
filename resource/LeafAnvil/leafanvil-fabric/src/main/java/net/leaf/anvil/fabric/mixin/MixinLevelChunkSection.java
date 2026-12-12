@@ -2,6 +2,8 @@ package net.leaf.anvil.fabric.mixin;
 
 import io.github.dailystruggle.anvil.LcaSectionBacking;
 import net.leaf.anvil.common.LcaSectionBridge;
+import net.leaf.anvil.common.LeafAnvilRuntime;
+import net.leaf.anvil.fabric.DirectLcaChunkActivator;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
@@ -18,13 +20,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
  * Live `LevelChunkSection` Mixin on Fabric binding {@link LcaSectionBacking} (`leafanvil-ADR-002`
- * & `leafanvil-ADR-003`).
+ * &amp; `leafanvil-ADR-003`).
  *
- * <p>Masks `(x & 15)`, `(y & 15)`, `(z & 15)` at entry, evicts `this.states` to a `0-bit`
+ * <p>Masks {@code (x & 15)}, {@code (y & 15)}, {@code (z & 15)} at entry, evicts `this.states` to a `0-bit`
  * `ZeroBitStorage` shell on attachment, and publishes `nonEmptyBlockCount` after updating
  * `dirtyOverlay` and `dirtyOctantMask64` (`Invariant 1`).</p>
  *
- * @governedBy leafanvil-ADR-002, leafanvil-ADR-003, anvil-api-ADR-003, rtp-fabric-ADR-002, ADR-115
+ * @governedBy leafanvil-ADR-002, leafanvil-ADR-003, anvil-api-ADR-003, anvil-api-ADR-007, rtp-fabric-ADR-002, ADR-115
  * @trace REQ-RTP-S-004, REQ-RTP-S-005
  */
 @Mixin(LevelChunkSection.class)
@@ -32,6 +34,9 @@ public abstract class MixinLevelChunkSection implements LcaSectionBridge {
 
     @Shadow
     private short nonEmptyBlockCount;
+
+    @Shadow
+    private short fluidCount;
 
     @Shadow
     private short tickingBlockCount;
@@ -52,6 +57,9 @@ public abstract class MixinLevelChunkSection implements LcaSectionBridge {
     @Unique
     private volatile boolean leafanvil$shellEvicted;
 
+    @Unique
+    private volatile boolean leafanvil$skipRecalcBlockCounts;
+
     @Override
     public LcaSectionBacking leafanvil$getBacking() {
         return this.leafanvil$backing;
@@ -64,17 +72,29 @@ public abstract class MixinLevelChunkSection implements LcaSectionBridge {
 
     @Override
     public void leafanvil$setBacking(LcaSectionBacking backing, boolean evictToZeroBitShell) {
+        boolean alreadySameBacking = backing != null && this.leafanvil$backing == backing;
         this.leafanvil$backing = backing;
         if (backing != null) {
             this.tickingBlockCount = (short) backing.tickingBlockCount();
             this.tickingFluidCount = (short) backing.tickingFluidCount();
             this.nonEmptyBlockCount = (short) backing.nonEmptyBlockCount();
+            if (!alreadySameBacking) {
+                this.fluidCount = DirectLcaChunkActivator.computeColdFluidCount(backing);
+            }
             this.leafanvil$baseUniform = backing.isBaseUniform();
         } else {
             this.leafanvil$baseUniform = false;
             this.leafanvil$shellEvicted = false;
+            this.leafanvil$skipRecalcBlockCounts = false;
         }
         if (this.states instanceof PalettedContainerShellBridge shell) {
+            if (backing != null
+                    && evictToZeroBitShell
+                    && shell.leafanvil$getOwnerBacking() == backing
+                    && shell.leafanvil$isZeroBitShellEvicted()) {
+                this.leafanvil$shellEvicted = true;
+                return;
+            }
             shell.leafanvil$setOwnerBacking(backing);
             if (backing != null && evictToZeroBitShell) {
                 shell.leafanvil$evictVanillaBitStorageToZeroBitShell();
@@ -83,6 +103,25 @@ public abstract class MixinLevelChunkSection implements LcaSectionBridge {
                 this.leafanvil$shellEvicted = false;
             }
         }
+    }
+
+    @Override
+    public void leafanvil$setColdBackedCounts(
+            short nonEmptyBlockCount,
+            short fluidCount,
+            short tickingBlockCount,
+            short tickingFluidCount
+    ) {
+        this.nonEmptyBlockCount = nonEmptyBlockCount;
+        this.fluidCount = fluidCount;
+        this.tickingBlockCount = tickingBlockCount;
+        this.tickingFluidCount = tickingFluidCount;
+        this.leafanvil$skipRecalcBlockCounts = true;
+    }
+
+    @Override
+    public void leafanvil$setSkipRecalcBlockCounts(boolean skip) {
+        this.leafanvil$skipRecalcBlockCounts = skip;
     }
 
     @Override
@@ -186,11 +225,34 @@ public abstract class MixinLevelChunkSection implements LcaSectionBridge {
 
     @Inject(method = "recalcBlockCounts", at = @At("HEAD"), cancellable = true, require = 0)
     private void leafanvil$onRecalcBlockCounts(CallbackInfo ci) {
+        if (this.leafanvil$skipRecalcBlockCounts) {
+            this.leafanvil$skipRecalcBlockCounts = false;
+            LeafAnvilRuntime rt = LeafAnvilRuntime.activeInstance();
+            if (rt != null) {
+                rt.chunkCoordinator().recordRecalcBlockCountsSkipped();
+            }
+            ci.cancel();
+            return;
+        }
         LcaSectionBacking backing = this.leafanvil$backing;
+        if (backing == null && this.states instanceof PalettedContainerShellBridge shell) {
+            LcaSectionBacking shellBacking = shell.leafanvil$getOwnerBacking();
+            if (shellBacking != null) {
+                backing = shellBacking;
+                this.leafanvil$backing = shellBacking;
+                this.leafanvil$baseUniform = shellBacking.isBaseUniform();
+                this.leafanvil$shellEvicted = shell.leafanvil$isZeroBitShellEvicted();
+            }
+        }
         if (backing != null) {
             this.tickingBlockCount = (short) backing.tickingBlockCount();
             this.tickingFluidCount = (short) backing.tickingFluidCount();
             this.nonEmptyBlockCount = (short) backing.nonEmptyBlockCount();
+            this.fluidCount = DirectLcaChunkActivator.computeColdFluidCount(backing);
+            LeafAnvilRuntime rt = LeafAnvilRuntime.activeInstance();
+            if (rt != null) {
+                rt.chunkCoordinator().recordRecalcBlockCountsSkipped();
+            }
             ci.cancel();
         }
     }

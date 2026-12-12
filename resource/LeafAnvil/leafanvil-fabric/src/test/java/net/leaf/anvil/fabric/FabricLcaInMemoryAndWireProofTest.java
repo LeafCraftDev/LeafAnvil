@@ -157,9 +157,14 @@ public class FabricLcaInMemoryAndWireProofTest {
 
         RealOverworldColumn column = buildReal24SectionOverworldColumn(0, 0, new SplittableRandom(26_1_2_001L));
 
-        assertEquals(LcaSectionBacking.STAGE_LINEAR_16, column.serverBackings[6].overlayStage());
+        assertEquals(LcaSectionBacking.STAGE_LINEAR_8, column.serverBackings[5].overlayStage());
+        assertEquals(LcaSectionBacking.LINEAR_8_CAPACITY, column.serverBackings[5].activeOverlayCapacity());
+        assertEquals(6, column.serverBackings[5].dirtyCount());
+        assertEquals(LcaSectionBacking.STAGE_HASH_64, column.serverBackings[6].overlayStage());
+        assertEquals(LcaSectionBacking.HASH_32_CAPACITY, column.serverBackings[6].activeOverlayCapacity());
         assertEquals(14, column.serverBackings[6].dirtyCount());
         assertEquals(LcaSectionBacking.STAGE_HASH_64, column.serverBackings[7].overlayStage());
+        assertEquals(LcaSectionBacking.HASH_64_CAPACITY, column.serverBackings[7].activeOverlayCapacity());
         assertEquals(36, column.serverBackings[7].dirtyCount());
         assertTrue(column.serverBackings[7].maxProbeLengthInOverlay() <= 16);
 

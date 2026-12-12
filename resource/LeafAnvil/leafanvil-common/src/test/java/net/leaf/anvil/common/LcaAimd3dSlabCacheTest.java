@@ -214,7 +214,8 @@ class LcaAimd3dSlabCacheTest {
                 assertEquals(1, coordinator.dirtyChunkCount(), "Mutated chunk must occupy 1 slot in DirtyChunkLruCache");
                 assertTrue(coordinator.isChunkInDirtyLru("minecraft:overworld", 4, -7));
                 assertFalse(col.section(8).hasHydratedCompactBaseIndex(), "Sparse cell writes must leave CompactBaseIndex == null");
-                assertEquals(16, col.section(8).activeOverlayCapacity(), "2 sparse edits must occupy 16-slot L1 line (64 B)");
+                assertEquals(LcaSectionBacking.LINEAR_8_CAPACITY, col.section(8).activeOverlayCapacity(),
+                        "2 sparse edits must occupy 8-slot linear overlay (32 B)");
 
                 // Verify wire slice exports cold baseFrame + 2 packed 4-byte dirty modifiers without flushing
                 EntryFullChunk dirtyWire = col.toWireFullChunkEntry(71L);

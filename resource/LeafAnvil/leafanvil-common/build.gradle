@@ -11,15 +11,15 @@ java {
 }
 
 dependencies {
-    api project(':anvil-api')
-    api project(':server-api')
-    api project(':yaml-api')
-    api project(':units-api')
-    api project(':bit-api')
-    api project(':commands-api')
-    api project(':menu-api')
-    api project(':effects-api')
-    api project(':predict-api')
+    api "io.github.leafcraftdev:anvil-api:1.0.5"
+    api "io.github.leafcraftdev:server-api:1.0.0"
+    api "io.github.leafcraftdev:yaml-api:1.0.1"
+    api "io.github.leafcraftdev:units-api:1.0.1"
+    api "io.github.leafcraftdev:bit-api:1.0.0"
+    api "io.github.leafcraftdev:commands-api:1.0.1"
+    api "io.github.leafcraftdev:menu-api:1.0.0"
+    api "io.github.leafcraftdev:effects-api:1.0.0"
+    api "io.github.leafcraftdev:predict-api:1.0.0"
 
     testImplementation rootProject.libs.jqwik
 }
@@ -31,7 +31,7 @@ test {
 }
 
 processResources {
-    from("${rootProject.projectDir}/api/anvil-api/docs") {
+    from("${rootProject.projectDir}/docs/sdk/anvil-api/docs") {
         include 'ICD.md'
         into 'docs'
     }
@@ -46,7 +46,7 @@ processResources {
         include 'LICENSE'
         into 'META-INF/leafanvil'
     }
-    from("${rootProject.projectDir}/api/anvil-api/docs") {
+    from("${rootProject.projectDir}/docs/sdk/anvil-api/docs") {
         include 'ICD.md'
         into 'META-INF/leafanvil'
     }

@@ -114,7 +114,8 @@ public final class FabricLeafAnvilMod implements ModInitializer {
     private LeafAnvilRuntime runtime;
 
     /**
-     * Snapshot of live dev-build telemetry comparing vanilla vs. `.lca` in-memory and wire footprints.
+     * Snapshot of live dev-build telemetry comparing vanilla vs. `.lca` in-memory, wire, and
+     * zero-copy off-heap Mode A load footprints.
      */
     public record DevTelemetrySnapshot(
             long chunksSampled,
@@ -128,8 +129,54 @@ public final class FabricLeafAnvilMod implements ModInitializer {
             long vanillaWireZlibBytes,
             long lcaWireLcd2Bytes,
             double wireReductionPct,
-            long cleanRevisitAckBytes
+            long cleanRevisitAckBytes,
+            long directOffHeapReads,
+            long directOffHeapActivations,
+            long fastNbtBypassed,
+            long fastNbtParsed,
+            long recalcBlockCountsSkipped,
+            long directLoadFallbacks,
+            long directBindNanos,
+            long directActivateNanos
     ) {
+        public DevTelemetrySnapshot(
+                long chunksSampled,
+                long sectionsSampled,
+                long uniformSections,
+                long nonUniformSections,
+                long vanillaMemoryBytes,
+                long lcaMemoryBytes,
+                double memoryReductionPct,
+                long batchesSampled,
+                long vanillaWireZlibBytes,
+                long lcaWireLcd2Bytes,
+                double wireReductionPct,
+                long cleanRevisitAckBytes
+        ) {
+            this(
+                    chunksSampled,
+                    sectionsSampled,
+                    uniformSections,
+                    nonUniformSections,
+                    vanillaMemoryBytes,
+                    lcaMemoryBytes,
+                    memoryReductionPct,
+                    batchesSampled,
+                    vanillaWireZlibBytes,
+                    lcaWireLcd2Bytes,
+                    wireReductionPct,
+                    cleanRevisitAckBytes,
+                    0L,
+                    0L,
+                    0L,
+                    0L,
+                    0L,
+                    0L,
+                    0L,
+                    0L
+            );
+        }
+
         public String toJson() {
             return String.format(
                     Locale.ROOT,
@@ -145,7 +192,15 @@ public final class FabricLeafAnvilMod implements ModInitializer {
                             + "  \"vanillaWireZlibBytes\": %d,\n"
                             + "  \"lcaWireLcd2Bytes\": %d,\n"
                             + "  \"wireReductionPct\": %.2f,\n"
-                            + "  \"cleanRevisitAckBytes\": %d\n"
+                            + "  \"cleanRevisitAckBytes\": %d,\n"
+                            + "  \"directOffHeapReads\": %d,\n"
+                            + "  \"directOffHeapActivations\": %d,\n"
+                            + "  \"fastNbtBypassed\": %d,\n"
+                            + "  \"fastNbtParsed\": %d,\n"
+                            + "  \"recalcBlockCountsSkipped\": %d,\n"
+                            + "  \"directLoadFallbacks\": %d,\n"
+                            + "  \"directBindNanos\": %d,\n"
+                            + "  \"directActivateNanos\": %d\n"
                             + "}\n",
                     chunksSampled,
                     sectionsSampled,
@@ -158,7 +213,15 @@ public final class FabricLeafAnvilMod implements ModInitializer {
                     vanillaWireZlibBytes,
                     lcaWireLcd2Bytes,
                     wireReductionPct,
-                    cleanRevisitAckBytes
+                    cleanRevisitAckBytes,
+                    directOffHeapReads,
+                    directOffHeapActivations,
+                    fastNbtBypassed,
+                    fastNbtParsed,
+                    recalcBlockCountsSkipped,
+                    directLoadFallbacks,
+                    directBindNanos,
+                    directActivateNanos
             );
         }
 
@@ -167,7 +230,9 @@ public final class FabricLeafAnvilMod implements ModInitializer {
                     Locale.ROOT,
                     "[LeafAnvil Telemetry] chunks=%d sections=%d (uniform=%d, nonUniform=%d) "
                             + "| RAM: vanilla=%d B vs lca=%d B (-%.2f%%) "
-                            + "| Wire (batches=%d): vanillaZlib=%d B vs lcaLcd2=%d B (-%.2f%%, cleanRevisitAck=%d B)",
+                            + "| Wire (batches=%d): vanillaZlib=%d B vs lcaLcd2=%d B (-%.2f%%, cleanRevisitAck=%d B) "
+                            + "| DirectLoad: reads=%d activations=%d fastNbtBypassed=%d fastNbtParsed=%d "
+                            + "recalcSkipped=%d fallbacks=%d bindMs=%.2f activateMs=%.2f",
                     chunksSampled,
                     sectionsSampled,
                     uniformSections,
@@ -179,7 +244,15 @@ public final class FabricLeafAnvilMod implements ModInitializer {
                     vanillaWireZlibBytes,
                     lcaWireLcd2Bytes,
                     wireReductionPct,
-                    cleanRevisitAckBytes
+                    cleanRevisitAckBytes,
+                    directOffHeapReads,
+                    directOffHeapActivations,
+                    fastNbtBypassed,
+                    fastNbtParsed,
+                    recalcBlockCountsSkipped,
+                    directLoadFallbacks,
+                    directBindNanos / 1_000_000.0,
+                    directActivateNanos / 1_000_000.0
             );
         }
     }
@@ -1730,6 +1803,9 @@ public final class FabricLeafAnvilMod implements ModInitializer {
         long lWire = telemetryLcaWireLcd2Bytes.get();
         double wireRed = vWire > 0 ? (1.0 - ((double) lWire / (double) vWire)) * 100.0 : 0.0;
 
+        net.leaf.anvil.common.LcaInMemoryChunkCoordinator.DirectLoadTelemetrySnapshot dl =
+                activeCoordinator().directLoadTelemetrySnapshot();
+
         return new DevTelemetrySnapshot(
                 telemetryChunksSampled.get(),
                 telemetrySectionsSampled.get(),
@@ -1742,7 +1818,15 @@ public final class FabricLeafAnvilMod implements ModInitializer {
                 vWire,
                 lWire,
                 wireRed,
-                telemetryCleanRevisitAckBytes.get()
+                telemetryCleanRevisitAckBytes.get(),
+                dl.directOffHeapReads(),
+                dl.directOffHeapActivations(),
+                dl.fastNbtBypassed(),
+                dl.fastNbtParsed(),
+                dl.recalcBlockCountsSkipped(),
+                dl.directLoadFallbacks(),
+                dl.directBindNanos(),
+                dl.directActivateNanos()
         );
     }
 
@@ -1870,7 +1954,26 @@ public final class FabricLeafAnvilMod implements ModInitializer {
         int minSectionY = level.getMinSectionY();
         int maxSectionY = level.getMaxSectionY() - 1;
         int sectionCount = Math.max(1, maxSectionY - minSectionY + 1);
-        this.runtime.attachAndInterceptWorld(name, dimDir, minSectionY, sectionCount, level);
+        io.github.dailystruggle.anvil.LcaRegionFileStorage.LcaWorldStorageSession session =
+                this.runtime.attachAndInterceptWorld(name, dimDir, minSectionY, sectionCount, level);
+        if (session != null && session.voxelStorage() != null) {
+            net.leaf.anvil.common.LcaInMemoryChunkCoordinator coord = this.runtime.chunkCoordinator();
+            coord.bindWorldVoxelStorage(
+                    name,
+                    session.voxelStorage(),
+                    DirectLcaChunkActivator.CANONICAL_TO_RUNTIME_LOOKUP,
+                    DirectLcaChunkActivator.RUNTIME_TO_CANONICAL_LOOKUP
+            );
+            String fullId = level.dimension().identifier().toString();
+            if (!fullId.equalsIgnoreCase(name)) {
+                coord.bindWorldVoxelStorage(
+                        fullId,
+                        session.voxelStorage(),
+                        DirectLcaChunkActivator.CANONICAL_TO_RUNTIME_LOOKUP,
+                        DirectLcaChunkActivator.RUNTIME_TO_CANONICAL_LOOKUP
+                );
+            }
+        }
     }
 
     private static String worldName(ServerLevel level) {

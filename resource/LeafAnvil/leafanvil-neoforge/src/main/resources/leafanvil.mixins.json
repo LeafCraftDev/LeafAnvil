@@ -4,7 +4,10 @@
   "package": "net.leaf.anvil.neoforge.mixin",
   "compatibilityLevel": "JAVA_21",
   "mixins": [
+    "MixinChunkMap",
+    "MixinCompoundTag",
     "MixinCompressionEncoder",
+    "MixinIOWorker",
     "MixinLevelChunkSection",
     "MixinPalettedContainer",
     "MixinPlayerChunkSender",

@@ -13,7 +13,7 @@ dependencies {
     compileOnly 'io.netty:netty-transport:4.1.115.Final'
     compileOnly 'io.netty:netty-buffer:4.1.115.Final'
     compileOnly 'io.netty:netty-common:4.1.115.Final'
-    implementation project(':commands-api')
+    implementation "io.github.leafcraftdev:commands-api:1.0.1"
 
     testImplementation 'io.papermc.paper:paper-api:1.21.4-R0.1-SNAPSHOT'
     testImplementation 'io.netty:netty-transport:4.1.115.Final'

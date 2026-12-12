@@ -338,9 +338,27 @@ Following `anvil-api-ADR-002`, `LcaRegionReader` implements `BuiltInTestable`:
 4. **Tier 4 - Copy-on-Write (`CoW`) Prior-Generation Pointer Rollback (`rollbackCorruptChunkToPriorCoW`):**
    - Because live saves rotate to fresh `256B` CoW slabs before swapping the directory pointer, `LcaLiveArchive` retains `prevChunkPointers[1024]`, allowing $O(1)$ rollback to the previous verified generation if an interrupted write is detected.
 
+#### 7.3 Minecraft `26.4+` `16×16×16` Per-Block Biomes & Lowercase `status` Inside `LCA_FORMAT_VERSION_V3` (`0x0003`)
+Minecraft `26.4` (`DataVersion = 5131`) increases per-section biome granularity from `4×4×4` (`64` cells) to `16×16×16` (`4,096` cells) and renames the root NBT chunk status key from `"Status"` to `"status"`. Because `LCA_FORMAT_VERSION_V3` (`0x0003`) remained pre-release, both changes are encoded natively inside `V3` without introducing a `V4` superblock version:
+
+- **Dual-Resolution `BiomePaletteSection` (`4` or `16` cells per axis):**
+  - Preserves the 3-component record signature `(int sectionY, List<String> palette, long[] data)`.
+  - Single-entry palettes (`palette.size() == 1`, `data == null`) are resolution-invariant and require zero wire change (`bLen == 0` chunk-default elision or `bLen == 1` + `dictId`).
+  - For `palette.size() >= 2`, Mojang's non-spanning packed `long[]` lengths for `64` cells (`1..7` longs) and `4,096` cells (`64..820` longs) are strictly disjoint; `BiomePaletteSection.isPerBlockGrid(paletteSize, data)` dispatches unambiguously, and `hasMalformedData()` / `biomeIdAt()` fail closed (`null`) on lengths strictly between the `64`-cell and `4,096`-cell requirements (`S-004`).
+- **Inline `4,096`-Biome Wire Framing (`BIOME_4096_MARKER = 65`):**
+  - Legacy `4×4×4` inline biome blocks encode `bLen ∈ [0..64]`, while chunk biome template references occupy `0x80..0xBF` (bit `7 == 1`). Escaping multi-biome `16×16×16` sections with `varInt(65)` (`0x41`, `> 64` and bit `7 == 0`) has zero wire collision with `4×4×4` sections or template references and fails closed (`CBIT T7`) on legacy decoders.
+  - Payload layout: `varInt(65)` + `varInt(actualBLen)` (`2..4096`) + `actualBLen × varInt(dictId)` + `modeByte`:
+    - `modeByte = 0x00` (`BIOME_4096_MODE_RLE`): `CURVE_XZY` extended RLE (`varInt(runCount)`). When `actualBLen <= 8`, each run is encoded in 1 byte `(pIdx << 5) | lenCode` where `lenCode < 31` yields `len = lenCode + 1` and `lenCode == 31` yields `len = 32 + varInt(ext)`. When `actualBLen > 8`, each run is `varInt(pIdx) + varInt(len - 1)`.
+    - `modeByte = 0x01` (`BIOME_4096_MODE_RAW_PACKED`): Raw big-endian Mojang-packed `long[requiredLongs(actualBLen, 4096)]`, automatically selected whenever `rleTotalBytes >= rawTotalBytes` so adversarial high-entropy biome patterns never expand past the vanilla packed ceiling.
+  - Vertical `BiomeTemplate` deduplication (`0x80 | tmplIdx`) remains unchanged and caches `4,096`-cell templates seamlessly.
+  - **Memory Hygiene & `CBIT` Bounds:** `ScratchArena` allocates `biomeCells4096` lazily via `ensureBiome4096Cells()` so `64`-biome worlds incur zero extra heap overhead. Decoders enforce `actualBLen ∈ [2..4096]` (`T7`), `dictId < dictBiomes.size()` (`T7`), `modeByte ∈ {0x00, 0x01}` (`T5`), exact RLE cursor completion `== 4,096` (`T6`), and raw packed palette index `< actualBLen` (`T7`).
+- **Verbatim Lowercase `"status"` Preservation:**
+  - When a chunk root carries lowercase `"status"` (and no `"Status"`), `"minecraft:full"` / `"full"` records `statusOrdinal = 0xFE` (`STATUS_ORDINAL_ABSENT`) while retaining `"status"` verbatim in the residual NBT tail; non-full proto-chunk statuses (`"minecraft:terrain"`, `"minecraft:noise_biomes"`, `"minecraft:structure_starts"`, etc.) record `statusOrdinal = 0xFD` (`STATUS_ORDINAL_RESIDUAL`) while retaining `"status"` verbatim in the residual NBT tail.
+  - Direct view/probe paths (`readChunkView`, `readColumnProbe`, `readTerrainProbe`) continue returning `null` for `0xFD` proto-chunks and decoding `0xFE` full chunks, while `readChunk`, `readChunkNbtBytes`, and `transcodeToMca` preserve exact `"Status"` vs `"status"` key casing without synthesizing duplicate keys.
+
 ## Benchmarks (`1_21_R1` & `overworld_mountain_r.0.0.mca`, `LcaRegionCodecTest`)
 
-Measured in `LcaRegionCodecTest` with bit-exact voxel, biome, heightmap, and light round-trip parity across `.mca` fixtures (`1.20.4`, `1.21.4`, `26.1`, `26.3`) and random/sequential whole-region sweeps on the 64-chunk `1_21_R1` (`532,480 B` `.mca`) and `overworld_mountain_r.0.0.mca` (`495,616 B` `.mca`) benchmarks:
+Measured in `LcaRegionCodecTest` with bit-exact voxel, biome, heightmap, and light round-trip parity across `.mca` fixtures (`1.20.4`, `1.21.4`, `26.1`, `26.3`, `26.4`) and random/sequential whole-region sweeps on the 64-chunk `1_21_R1` (`532,480 B` `.mca`) and `overworld_mountain_r.0.0.mca` (`495,616 B` `.mca`) benchmarks:
 
 ### 1. `1_21_R1` 64-Chunk Benchmark (`532,480 B` Vanilla `.mca`, `299,918 B` `.linear`)
 
@@ -376,6 +394,7 @@ Measured in `LcaRegionCodecTest` with bit-exact voxel, biome, heightmap, and lig
 | Byte-Exact Offsets (`0` Slack, No Sub-Slab Free-List) | Without `256B` sub-slab rounding and free-list reuse, growing chunks spill to EOF on `24.4%` of saves, growing a `3.96 MB` region to `14.84 MB` over $10,000$ saves (`256B` sub-slabs achieve `95.0%` reuse and cap size at `6.80 MB`). |
 | Palletized Block-ID Gray Bitplanes or Brute-Force 4-Curve Trial | Gray-coding arbitrary palette IDs is `+30.3%` larger than per-state Delta-Roaring (`3,847.4 B/chunk` vs. `2,952.9 B/chunk`), and brute-force 4-curve trial encoding costs `837.8 us/chunk` (`3.97x`) compared to `228.2 us/chunk` (`1.08x`) for the 1-pass gradient predictor. |
 | Pure inverted per-palette Roaring bitmaps with no flat fallback | In dense sections with $50+$ distinct block states in one $16^3$ section, per-state container headers add overhead; the `leafrtp-ADR-072` hybrid crossover ceiling bounds worst-case sections at the flat bit-packed size. |
+| Per-Octant `4×4×4` Mini-Palette Bitpack (`SEC_EXT_COMPACTED_OCTANTS = 0x04`, `OCT_UNIFORM`/`2STATE`/`4STATE`/`DENSE`) | Empirically built and rejected: `58.4%` of real mountain octants are 2-state (`10 B`) or 4-state (`20 B`) bitmaps with no cross-octant RLE plus `~83 B/section` directory overhead, expanding Overworld Mountain Mode A by `+69.96%` (`8,315.0` vs. `4,892.3 KiB`, `1.02x` `.mca`) and Mode B `LCD2` by `+27.71%` (`4,767.0` vs. `3,732.8 KiB`), exceeding vanilla `.mca` on `1.21 r.0.0.mca` (`21.3` vs. `16.0 KiB`), inflating `500`-section non-uniform mountain payloads by `+108.2%` raw (`729.5` vs. `350.3 B/section`) and `+44.3%` on `LCA_NET_V1` `LCD2` (`243.9` vs. `169.0 KiB`), and slowing bulk 4,096-voxel materialization (`9.77 us` vs. `8.12 us`). Lazily stapled in-memory `R6` per-subsection bitset hints (`LcaDeltaRoaringReadIndex`) achieve faster scattered random reads (`21.34 ns` vs. `25.06 ns`) with `0%` disk/wire bloat and `0 B` overhead on unread sections. |
 
 ## Consequences
 
@@ -395,4 +414,5 @@ Measured in `LcaRegionCodecTest` with bit-exact voxel, biome, heightmap, and lig
 - [leafrtp-ADR-065](../../../../resource/LeafRTP/docs/adr/leafrtp-ADR-065-layered-spiral-hilbert-rle-index.md) - Layered Spiral-Hilbert RLE Index
 - [leafrtp-ADR-072](../../../../resource/LeafRTP/docs/adr/leafrtp-ADR-072-hybrid-bit-packed-and-16-bit-run-container-hazard-table.md) - Hybrid Bit-Packed and 16-Bit Run Container Hazard Table
 - [leafconfig-ADR-001](../../../../resource/LeafConfig/docs/adr/leafconfig-ADR-001-universal-server-config-atlas-and-web-ide.md) - Universal Server Config Atlas & 3D World Map Workspace
-- `io.github.dailystruggle.anvil.LcaRegionReader`, `io.github.dailystruggle.anvil.LcaRegionWriter`, `io.github.dailystruggle.anvil.LcaSectionCodec`, and `io.github.dailystruggle.anvil.LcaRegionCodecTest` (`api/anvil-api`)
+- `io.github.dailystruggle.anvil.LcaRegionReader`, `io.github.dailystruggle.anvil.LcaRegionWriter`, `io.github.dailystruggle.anvil.LcaSectionCodec`, `io.github.dailystruggle.anvil.LcaRegionCodecTest`, and `io.github.dailystruggle.anvil.Mc264BiomeLcaParityTest` (`api/anvil-api`)
+

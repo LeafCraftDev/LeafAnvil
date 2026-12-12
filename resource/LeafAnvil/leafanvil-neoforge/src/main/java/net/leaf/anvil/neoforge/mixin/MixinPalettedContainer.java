@@ -114,6 +114,18 @@ public abstract class MixinPalettedContainer<T> implements PalettedContainerShel
                 freed > 0 || LcaSectionBridge.inspectPalettedContainerRawLongArrayBytes(this) == 0;
         return freed;
     }
+
+    @Override
+    public void leafanvil$bindPreEvictedZeroBitShell(LcaSectionBacking backing) {
+        this.leafanvil$ownerBacking = backing;
+        if (backing == null) {
+            this.leafanvil$baseUniform = false;
+            this.leafanvil$zeroBitShellEvicted = false;
+        } else {
+            this.leafanvil$baseUniform = backing.isBaseUniform();
+            this.leafanvil$zeroBitShellEvicted = true;
+        }
+    }
     @Inject(method = "get(III)Ljava/lang/Object;", at = @At("HEAD"), cancellable = true)
     private void leafanvil$onGet(int x, int y, int z, CallbackInfoReturnable<T> cir) {
         LcaSectionBacking backing = this.leafanvil$ownerBacking;

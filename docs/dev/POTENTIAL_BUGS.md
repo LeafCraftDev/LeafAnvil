@@ -62,6 +62,16 @@ Entries in the *Open* section are ordered by **priority** (highest first): runti
 - **Impact:** Native compilation of `resource/LeafVideo/native/lcv_codec_system_plugins.c` fails in `:leaf-video:compileAndRunNativeGate1` and `:resource:LeafVideo:compileNativeAccel`.
 - **Suggested next step:** In `lcv_vlc_demux_open`, open `psz_file` with `fopen(psz_file, "rb")`, determine `file_size` via `fseeko`/`ftello`, allocate `sb_offs`/`sb_lens`/`sb_ks` up to `LCV_MAX_SCAN_SUPERBLOCKS`, call the 7-argument `lcv_sys_index_file_superblocks(fp, (uint64_t)fsz, sb_offs, sb_lens, sb_ks, hdr0, LCV_MAX_SCAN_SUPERBLOCKS)`, and parse `w`, `h`, `fps_num`, `fps_den` from `hdr0` + `lcv_sys_resolve_tracks_or_obs_fps`.
 
+### 2026-12-10 — `resource/LeafDesk/` missing from `scripts/pre_push_guard.py` private markers
+
+- **Severity:** Medium
+- **Status:** Open
+- **Discovered during:** Maven-mode public product export validation (`LeafAnvil` projection)
+- **Location:** `scripts/pre_push_guard.py` (`PRIVATE_PATH_PREFIXES` and `PRIVATE_GRADLE_MARKERS`) vs. `settings.gradle` line 568 (`include 'resource:LeafDesk'`)
+- **Symptom / hypothesis:** `resource/LeafDesk` is a private resource included in `settings.gradle`, but `scripts/pre_push_guard.py` does not yet list `"resource/LeafDesk/"` in `PRIVATE_PATH_PREFIXES` or `"resource:LeafDesk"` in `PRIVATE_GRADLE_MARKERS`. `sync_public_oss_pr.py` now strips non-target `resource:<Other>` includes structurally, so projected repos do not include it, but `pre_push_guard.py` itself will not flag an accidental commit touching `resource/LeafDesk/`.
+- **Impact:** Missing defense-in-depth leak audit coverage for `resource/LeafDesk/` in `pre_push_guard.py`.
+- **Suggested next step:** Add `"resource/LeafDesk/"` to `PRIVATE_PATH_PREFIXES` and `"resource:LeafDesk"` / `"resource/LeafDesk"` to `PRIVATE_GRADLE_MARKERS` in `scripts/pre_push_guard.py`, with a corresponding assertion in `scripts/tests/test_sync_public_oss_pr.py`.
+
 ### 2026-10-08 — Probe governor's probe time includes coalescer queue wait
 
 - **Severity:** Medium
@@ -211,4 +221,16 @@ Entries in the *Open* section are ordered by **priority** (highest first): runti
 - **Impact:** Running `scripts/tests/test_build_front_pages.py` fails 1 of 57 tests on that outdated negative assertion while `build_front_pages.py --all` passes cleanly.
 - **Suggested next step:** Update `test_adr126_release_workflows_and_support_bot_manifest` in `scripts/tests/test_build_front_pages.py` to expect `leafsleuth:` alongside the other published products.
 
+### 2026-12-11 - `Wave2AdrCompletionTest#backpressurePacesGenerationRateWithoutShrinkingSendDistance` flakes when test JVM heap >= 85%
+
+- **Severity:** Low
+- **Status:** Open
+- **Discovered during:** `GoldLeafTestSuite` verification after streaming default promotion
+- **Location:** `GoldLeaf/folia-server/src/test/java/dev/leafcraft/goldleaf/Wave2AdrCompletionTest.java` lines 73–99
+- **Symptom / hypothesis:** `backpressurePacesGenerationRateWithoutShrinkingSendDistance` evaluates `AdaptiveChunkGenBackpressure.DEFAULT` against live test-JVM heap occupancy; if prior tests in the same JUnit worker temporarily push live heap `>= 0.85` (`chunkGenHeapHardRatio`), `evaluateOrDefault` legitimately returns `0L`, tripping `assertTrue(pacedMaxGens >= 1L && pacedMaxGens < 16L)`.
+- **Impact:** Occasional non-deterministic failure in `GoldLeafTestSuite` under heavy JUnit JVM heap usage (passes cleanly on fresh `--rerun-tasks` run).
+- **Suggested next step:** Construct an isolated `AdaptiveChunkGenBackpressure` with a deterministic heap-occupancy supplier (e.g., `() -> 0.50D`) or test against the deterministic constructor instead of live `Runtime` heap in `Wave2AdrCompletionTest`.
+
 <!-- Append new entries above this comment, ordered by priority (highest severity first). Resolved entries are deleted, not archived. -->
+
+

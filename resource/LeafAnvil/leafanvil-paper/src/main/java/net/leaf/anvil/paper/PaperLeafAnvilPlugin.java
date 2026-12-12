@@ -116,15 +116,31 @@ public final class PaperLeafAnvilPlugin extends JavaPlugin implements Listener, 
             long vanillaWireZlibBytes,
             long lcaWireLcd2Bytes,
             double wireReductionPct,
-            long cleanRevisitAckBytes
+            long cleanRevisitAckBytes,
+            long directOffHeapReads,
+            long directOffHeapActivations,
+            long fastNbtBypassed,
+            long fastNbtParsed,
+            long recalcBlockCountsSkipped,
+            long directLoadFallbacks,
+            long directBindNanos,
+            long directActivateNanos
     ) {
-        public String toJson() {
-            return String.format(
-                    Locale.ROOT,
-                    "{\"chunksSampled\": %d, \"sectionsSampled\": %d, \"uniformSections\": %d, "
-                            + "\"nonUniformSections\": %d, \"vanillaMemoryBytes\": %d, \"lcaMemoryBytes\": %d, "
-                            + "\"memoryReductionPct\": %.2f, \"batchesSampled\": %d, \"vanillaWireZlibBytes\": %d, "
-                            + "\"lcaWireLcd2Bytes\": %d, \"wireReductionPct\": %.2f, \"cleanRevisitAckBytes\": %d}",
+        public DevTelemetrySnapshot(
+                long chunksSampled,
+                long sectionsSampled,
+                long uniformSections,
+                long nonUniformSections,
+                long vanillaMemoryBytes,
+                long lcaMemoryBytes,
+                double memoryReductionPct,
+                long batchesSampled,
+                long vanillaWireZlibBytes,
+                long lcaWireLcd2Bytes,
+                double wireReductionPct,
+                long cleanRevisitAckBytes
+        ) {
+            this(
                     chunksSampled,
                     sectionsSampled,
                     uniformSections,
@@ -136,7 +152,49 @@ public final class PaperLeafAnvilPlugin extends JavaPlugin implements Listener, 
                     vanillaWireZlibBytes,
                     lcaWireLcd2Bytes,
                     wireReductionPct,
-                    cleanRevisitAckBytes
+                    cleanRevisitAckBytes,
+                    0L,
+                    0L,
+                    0L,
+                    0L,
+                    0L,
+                    0L,
+                    0L,
+                    0L
+            );
+        }
+
+        public String toJson() {
+            return String.format(
+                    Locale.ROOT,
+                    "{\"chunksSampled\": %d, \"sectionsSampled\": %d, \"uniformSections\": %d, "
+                            + "\"nonUniformSections\": %d, \"vanillaMemoryBytes\": %d, \"lcaMemoryBytes\": %d, "
+                            + "\"memoryReductionPct\": %.2f, \"batchesSampled\": %d, \"vanillaWireZlibBytes\": %d, "
+                            + "\"lcaWireLcd2Bytes\": %d, \"wireReductionPct\": %.2f, \"cleanRevisitAckBytes\": %d, "
+                            + "\"directOffHeapReads\": %d, \"directOffHeapActivations\": %d, "
+                            + "\"fastNbtBypassed\": %d, \"fastNbtParsed\": %d, "
+                            + "\"recalcBlockCountsSkipped\": %d, \"directLoadFallbacks\": %d, "
+                            + "\"directBindNanos\": %d, \"directActivateNanos\": %d}",
+                    chunksSampled,
+                    sectionsSampled,
+                    uniformSections,
+                    nonUniformSections,
+                    vanillaMemoryBytes,
+                    lcaMemoryBytes,
+                    memoryReductionPct,
+                    batchesSampled,
+                    vanillaWireZlibBytes,
+                    lcaWireLcd2Bytes,
+                    wireReductionPct,
+                    cleanRevisitAckBytes,
+                    directOffHeapReads,
+                    directOffHeapActivations,
+                    fastNbtBypassed,
+                    fastNbtParsed,
+                    recalcBlockCountsSkipped,
+                    directLoadFallbacks,
+                    directBindNanos,
+                    directActivateNanos
             );
         }
 
@@ -145,7 +203,9 @@ public final class PaperLeafAnvilPlugin extends JavaPlugin implements Listener, 
                     Locale.ROOT,
                     "[LeafAnvil Telemetry] chunks=%d sections=%d (uniform=%d, nonUniform=%d) "
                             + "| RAM: vanilla=%d B vs lca=%d B (-%.2f%%) "
-                            + "| Wire (%d batches): vanillaZlib=%d B vs lcaLcd2=%d B (-%.2f%%, cleanRevisitAck=%d B)",
+                            + "| Wire (%d batches): vanillaZlib=%d B vs lcaLcd2=%d B (-%.2f%%, cleanRevisitAck=%d B) "
+                            + "| DirectLoad: reads=%d activations=%d fastNbtBypassed=%d fastNbtParsed=%d "
+                            + "recalcSkipped=%d fallbacks=%d bindMs=%.2f activateMs=%.2f",
                     chunksSampled,
                     sectionsSampled,
                     uniformSections,
@@ -157,7 +217,15 @@ public final class PaperLeafAnvilPlugin extends JavaPlugin implements Listener, 
                     vanillaWireZlibBytes,
                     lcaWireLcd2Bytes,
                     wireReductionPct,
-                    cleanRevisitAckBytes
+                    cleanRevisitAckBytes,
+                    directOffHeapReads,
+                    directOffHeapActivations,
+                    fastNbtBypassed,
+                    fastNbtParsed,
+                    recalcBlockCountsSkipped,
+                    directLoadFallbacks,
+                    directBindNanos / 1_000_000.0,
+                    directActivateNanos / 1_000_000.0
             );
         }
     }
@@ -741,8 +809,10 @@ public final class PaperLeafAnvilPlugin extends JavaPlugin implements Listener, 
                     "onAgentSectionMutated",
                     java.lang.invoke.MethodType.methodType(void.class, Object.class, int.class, int.class, int.class)
             );
-            LeafAnvilAgentBootstrap.registerChunkCodecHooks(null, null, mutationMh);
-            getLogger().info("[LeafAnvil] Bound -javaagent direct LevelChunkSection#setBlockState sparse dirty bridge.");
+            java.lang.invoke.MethodHandle hydrateMh =
+                    PaperDirectLcaHydrator.createBootstrapHydrateHandle(this::chunkCoordinator);
+            LeafAnvilAgentBootstrap.registerChunkCodecHooks(null, hydrateMh, mutationMh);
+            getLogger().info("[LeafAnvil] Bound -javaagent direct LevelChunkSection#setBlockState and SerializableChunkData#parse hooks.");
         } catch (Throwable t) {
             getLogger().log(Level.WARNING, "[LeafAnvil] Could not bind -javaagent hooks; using plugin fallback: " + t.getMessage(), t);
         }
@@ -861,7 +931,29 @@ public final class PaperLeafAnvilPlugin extends JavaPlugin implements Listener, 
                 int minSectionY = world.getMinHeight() >> 4;
                 int maxSectionY = (world.getMaxHeight() - 1) >> 4;
                 int sectionCount = Math.max(1, maxSectionY - minSectionY + 1);
-                this.runtime.attachAndInterceptWorld(world.getName(), dimDir, minSectionY, sectionCount, world);
+                io.github.dailystruggle.anvil.LcaRegionFileStorage.LcaWorldStorageSession session =
+                        this.runtime.attachAndInterceptWorld(world.getName(), dimDir, minSectionY, sectionCount, world);
+                if (session != null && session.voxelStorage() != null) {
+                    String dimKey = null;
+                    try {
+                        if (world.getKey() != null) {
+                            dimKey = world.getKey().toString();
+                        }
+                    } catch (Throwable t) {
+                        getLogger().log(
+                                Level.WARNING,
+                                "[LeafAnvil] Optional world key lookup failed for "
+                                        + world.getName() + ": " + t.getMessage(),
+                                t
+                        );
+                    }
+                    PaperDirectLcaHydrator.bindWorldStorage(
+                            this.runtime.chunkCoordinator(),
+                            world.getName(),
+                            dimKey,
+                            session.voxelStorage()
+                    );
+                }
             }
         }
         try {
@@ -1186,6 +1278,13 @@ public final class PaperLeafAnvilPlugin extends JavaPlugin implements Listener, 
     }
 
     public static synchronized DevTelemetrySnapshot snapshotTelemetry() {
+        LeafAnvilRuntime rt = LeafAnvilRuntime.activeInstance();
+        return snapshotTelemetry(rt != null ? rt.chunkCoordinator() : null);
+    }
+
+    public static synchronized DevTelemetrySnapshot snapshotTelemetry(
+            LcaInMemoryChunkCoordinator coordinatorOrNull
+    ) {
         long vMem = telemetryVanillaMemoryBytes.get();
         long lMem = telemetryLcaMemoryBytes.get();
         double memRed = vMem > 0 ? (1.0 - ((double) lMem / (double) vMem)) * 100.0 : 0.0;
@@ -1193,6 +1292,12 @@ public final class PaperLeafAnvilPlugin extends JavaPlugin implements Listener, 
         long vWire = telemetryVanillaWireZlibBytes.get();
         long lWire = telemetryLcaWireLcd2Bytes.get();
         double wireRed = vWire > 0 ? (1.0 - ((double) lWire / (double) vWire)) * 100.0 : 0.0;
+
+        LcaInMemoryChunkCoordinator.DirectLoadTelemetrySnapshot dl = (coordinatorOrNull != null)
+                ? coordinatorOrNull.directLoadTelemetrySnapshot()
+                : new LcaInMemoryChunkCoordinator.DirectLoadTelemetrySnapshot(
+                        0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L
+                );
 
         return new DevTelemetrySnapshot(
                 telemetryChunksSampled.get(),
@@ -1206,7 +1311,15 @@ public final class PaperLeafAnvilPlugin extends JavaPlugin implements Listener, 
                 vWire,
                 lWire,
                 wireRed,
-                telemetryCleanRevisitAckBytes.get()
+                telemetryCleanRevisitAckBytes.get(),
+                dl.directOffHeapReads(),
+                dl.directOffHeapActivations(),
+                dl.fastNbtBypassed(),
+                dl.fastNbtParsed(),
+                dl.recalcBlockCountsSkipped(),
+                dl.directLoadFallbacks(),
+                dl.directBindNanos(),
+                dl.directActivateNanos()
         );
     }
 
